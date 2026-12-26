@@ -1,3 +1,13 @@
 Workspace {
-    members: ["pkg/graph", "pkg/resolver", "pkg/extract", "pkg/watch", "pkg/hmr", "app"]
+    members: [
+        "pkg/graph",
+        "pkg/resolver",
+        "pkg/extract",
+        "pkg/watch",
+        "pkg/hmr",
+        "pkg/sourcemap",
+        "pkg/transform",
+        "pkg/bundle",
+        "app",
+    ]
 }

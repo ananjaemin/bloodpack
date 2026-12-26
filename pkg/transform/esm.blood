@@ -1,0 +1,269 @@
+namespace bp_transform
+
+priv struct ResultCode { text:str, esm:bool, lines:Vec<i64> }
+priv struct ImportRef { id:str, expr:str, platform:bool }
+priv struct Change { start:u64, end:u64, code:str }
+priv fn literal(p:str) -> bool { p.starts_with("'") || p.starts_with("\"") || p.starts_with("`") }
+priv fn load_module(o:TransformOptions,q:str,token:Token) -> str fails { TransformError } {
+    if o.dep_map.is_empty() { return "require($q)" }
+    let request = cooked(q) ?? q.clone()
+    let id = dependency_id(o,request,token)?
+    "_$$$$_REQUIRE($id)"
+}
+priv fn dependency_id(o:TransformOptions,request:str,token:Token) -> str fails { TransformError } {
+    for entry in o.dep_map {
+        let (spec,slot) = entry
+        if request == spec { return "_dependencyMap[$slot]" }
+    }
+    fail TransformError {message:"Missing dependency $request",line:token.line,column:token.column}
+}
+priv fn getter(name:str,expr:str) -> str {
+    "Object.defineProperty(exports, '$name', {enumerable:true,get:function(){return $expr;}});"
+}
+priv fn imported(refs:Vec<ImportRef>,id:str) -> str {
+    for item in refs { if item.id == id { return item.expr.clone() } }
+    ""
+}
+priv fn imported_name_collision(t:Vec<Token>,name:str) -> bool {
+    for token in t { if token.raw == name { return true } }
+    false
+}
+priv fn module_change(t:Vec<Token>,i:u64,o:TransformOptions,mut refs:Vec<ImportRef>) -> Change fails { TransformError } {
+    let imp = t[i].raw == "import"
+    let j = i+1
+    let mod = "_imp$i"
+    while imported_name_collision(t,mod) { mod.push("_") }
+    let code = ""
+    if imp && t[j+1].raw == "=" && t[j+2].raw == "require" && t[j+3].raw == "(" && literal(t[j+4].raw) {
+        let call = load_module(o,t[j+4].raw,t[j+4])?
+        let id = t[j].raw
+        refs.push(ImportRef {id:id.clone(),expr:id.clone(),platform:false})
+        return Change {start:i,end:semi(t,j+6),code:"const $id = $call;"}
+    }
+    let q = j
+    if !literal(t[q].raw) {
+        while q < t.len()-8 && t[q].raw != "from" && t[q].raw != ";" {
+            q = next_token(t,q)
+            if !imp && t[j].raw == "{" { break }
+        }
+        if t[q].raw == "from" { q += 1 }
+        else if imp || t[j].raw != "{" { fail invalid(t[i]) }
+    }
+    let local = !imp && t[j].raw == "{" && q == next_token(t,j)
+    let end = q
+    let source = ""
+    if !local {
+        if !literal(t[q].raw) { fail invalid(t[i]) }
+        source = t[q].raw.clone()
+        end += 1
+        if (t[end].raw == "with" || t[end].raw == "assert") && t[end+1].raw == "{" { end = next_token(t,end+1) }
+    }
+    let body = ""
+    let used = false
+    if imp && j < q && word(byte(t[j].raw,0)) {
+        refs.push(ImportRef {id:t[j].raw.clone(),expr:"($mod && $mod.__esModule ? $mod.default : $mod)",platform:false})
+        used = true
+        j += 1
+        if t[j].raw == "," { j += 1 }
+    }
+    if t[j].raw == "*" {
+        used = true
+        if t[j+1].raw == "as" {
+            let id = t[j+2].raw
+            if imp {
+                let ns = "_ns$i"
+                while imported_name_collision(t,ns) { ns.push("_") }
+                body.push("const $ns = $mod && $mod.__esModule ? $mod : Object.assign({default:$mod},$mod);")
+                refs.push(ImportRef {id:id.clone(),expr:ns.clone(),platform:false})
+            }
+            else { body.push(getter(id,mod)) }
+        } else {
+            body.push("Object.keys($mod).forEach(function(k){if(k !== 'default' && k !== '__esModule' && !Object.prototype.hasOwnProperty.call(exports,k)) Object.defineProperty(exports,k,{enumerable:true,get:function(){return $mod[k];}});});")
+        }
+    } else if t[j].raw == "{" {
+        let stop = t[j].pair
+        j += 1
+        while j < stop {
+            let key = t[j].raw
+            if (key == "type" || key == "typeof") && word(byte(t[j+1].raw,0)) && t[j+1].raw != "as" {
+                while j < stop && t[j].raw != "," { j += 1 }
+            } else {
+                if t[j+1].raw == "as" { j += 2 }
+                let id = t[j].raw
+                used = true
+                if imp {
+                    refs.push(ImportRef {id:id.clone(),expr:"$mod.$key",platform:key == "Platform" && source.contains("react-native")})
+                } else if local {
+                    let expr = imported(refs,key)
+                    body.push(getter(id,if expr.is_empty() { key } else { expr }))
+                } else { body.push(getter(id,"$mod.$key")) }
+                j += 1
+            }
+            if t[j].raw == "," { j += 1 }
+        }
+    }
+    if !local && (used || literal(t[i+1].raw) || t[i+1].raw == "{" && t[i+1].pair == i+2) {
+        let call = load_module(o,source,t[q])?
+        if used { code.push("const $mod = $call;") } else { code.push("$call;") }
+    }
+    code.push(body)
+    Change {start:i,end:semi(t,end),code}
+}
+
+// Each preserved source span supplies its own origin. Hoisted imports get
+// their declaration's line, independently of the order of the module body.
+priv fn append_span(mut out:str,mut lines:Vec<i64>,s:str,line:u64) {
+    if s.is_empty() { return }
+    let origin = line-1
+    // Erasure can accidentally join two previously independent terminators.
+    if out.ends_with("\r") && s.starts_with("\n") { out.push(" ") }
+    if out.is_empty() || newline(out,out.len()-1) || out.len() >= 3 && separator(out,out.len()-3) {
+        lines[lines.len()-1] = origin.to_i64()
+    }
+    for k in 0..s.len() {
+        if newline(s,k) && !(s.byte(k) == 10 && k > 0 && s.byte(k-1) == 13) {
+            origin += 1
+            lines.push(origin.to_i64())
+        }
+    }
+    out.push(s)
+}
+priv fn lower(s:str,t:Vec<Token>,o:TransformOptions,uses:bool) -> ResultCode fails { TransformError } {
+    let limit = t.len()-8
+    let bindings = scopes(t)
+    let refs = Vec.new<ImportRef>()
+    let imports = Vec.new<Change>()
+    let getters = ""
+    let esm = false
+    for i in 1..limit {
+        if t[i].parent != 0 || t[i-1].raw == "." { continue }
+        let p = t[i].raw
+        let n = t[i+1].raw
+        if p == "export" { esm = true }
+        if p == "import" && n != "(" && n != "." {
+            esm = true
+            imports.push(module_change(t,i,o,mut refs)?)
+        }
+    }
+    let body = ""
+    let body_lines:Vec<i64> = [0]
+    let i:u64 = 1
+    let at:u64 = 0
+    let line:u64 = 1
+    let idx:u64 = 0
+    if s.starts_with("#!") {
+        while at < s.len() && !newline(s,at) { at += 1 }
+    }
+    while i < limit {
+        let p = t[i].raw
+        let n = t[i+1].raw
+        let prev = t[i-1].raw
+        let j = i
+        let replacement = ""
+        if idx < imports.len() && imports[idx].start == i {
+            j = imports[idx].end
+            idx += 1
+        } else if p == "export" && t[i].parent == 0 && prev != "." {
+            if n == "{" || n == "*" {
+                let change = module_change(t,i,o,mut refs)?
+                j = change.end
+                if n == "{" && t[next_token(t,i+1)].raw != "from" { getters.push(change.code) }
+                else { replacement = change.code }
+            } else if n == "=" {
+                j = i+2
+                replacement = "module.exports ="
+            } else {
+                let def = n == "default"
+                j = if def { i+2 } else { i+1 }
+                let k = if t[j].raw == "async" { j+1 } else { j }
+                let name = if t[k+1].raw == "*" { k+2 } else { k+1 }
+                let id = t[name].raw
+                if variable(n) {
+                    for bound in declarators(t,k+1,limit) { getters.push(getter(bound,bound)) }
+                } else if def && (!(t[k].raw == "function" || t[k].raw == "class") || !word(byte(id,0)) || id == "extends") {
+                    replacement = "exports.default ="
+                } else { getters.push(getter(if def { "default" } else { id },id)) }
+            }
+        } else if prev != "." && p == "import" && n == "(" && literal(t[i+2].raw) && t[i+3].raw == ")" {
+            let call = load_module(o,t[i+2].raw,t[i+2])?
+            replacement = "Promise.resolve().then(function(){return $call;})"
+            j = i+4
+        } else if !o.dep_map.is_empty() && p == "require" && prev != "." && prev != "#" && prev != "new" &&
+                  (n == "(" || n == "." && t[i+2].raw == "resolveWeak" && t[i+3].raw == "(") &&
+                  !hidden(bindings,i,p) && imported(refs,p).is_empty() {
+            let weak = n == "."
+            let open = if weak { i+3 } else { i+1 }
+            let close = t[open].pair
+            let end = if close > open && t[close-1].raw == "," { close-1 } else { close }
+            if fold_request(t,open+1,end) is .Some(request) {
+                let id = dependency_id(o,request,t[open+1])?
+                replacement = if weak { id.clone() } else { "_$$$$_REQUIRE($id)" }
+                j = close+1
+            }
+        } else if prev != "." && (p == "__DEV__" || p == "Platform" || !refs.is_empty() && word(byte(p,0)) && !imported(refs,p).is_empty()) &&
+                  !(n == ":" && !ternary(t,i)) && !(n == "(" && t[next_token(t,i+1)].raw == "{") && !hidden(bindings,i,p) {
+            let expr = imported(refs,p)
+            let platform = expr.is_empty()
+            for item in refs { if item.id == p { platform = item.platform } }
+            if o.fold_platform && p == "__DEV__" && expr.is_empty() {
+                replacement = if o.dev { "true" } else { "false" }
+                j = i+1
+            } else if o.fold_platform && platform && p == "Platform" && n == "." && t[i+2].raw == "OS" {
+                replacement = std.json.encode(o.platform)
+                j = i+3
+                let safe = prev == "" || prev == "(" || prev == ";" || prev == "return" || prev == "{" || prev == "," || prev == "=>" || prev == "&" || prev == "|"
+                if safe && (t[j].raw == "=" || t[j].raw == "!") && t[j+1].raw == "=" && t[j+2].raw == "=" && literal(t[j+3].raw) && t[j+3].raw.len() >= 2 {
+                    let q = t[j+3].raw
+                    let same = q[1..q.len()-1] == o.platform
+                    let tail = t[j+4].raw
+                    if tail == "" || tail == ";" || tail == ")" || tail == "&" || tail == "|" || tail == "?" || tail == "," {
+                        replacement = if same == (t[j].raw == "=") { "true" } else { "false" }
+                        j += 4
+                    }
+                }
+            } else if !expr.is_empty() {
+                replacement = if n == "(" { "(0,$expr)" } else { expr.clone() }
+                j = i+1
+            }
+            if j == i+1 && (prev == "{" || prev == ",") && (n == "," || n == "}") && t[t[i].parent].raw == "{" && !t[t[i].parent].interpolation {
+                replacement = "$p: $replacement"
+            }
+        }
+        if j <= i {
+            if p == "<" && expression_start(prev) && (word(byte(n,0)) || n == ">") && jsx_file(o.filename) { fail invalid(t[i]) }
+            i += 1
+            continue
+        }
+        append_span(mut body,mut body_lines,s[at..t[i].start].clone(),line)
+        at = t[j-1].end
+        pad(mut replacement,s[t[i].start..at],false)
+        append_span(mut body,mut body_lines,replacement,t[i].line)
+        line = t[j-1].line
+        i = j
+    }
+    append_span(mut body,mut body_lines,s[at..s.len()].clone(),line)
+    let head = ""
+    let lines:Vec<i64> = [0]
+    if esm || uses && o.jsx == .Automatic && (t[1].raw == "'use strict'" || t[1].raw == "\"use strict\"") { head.push("'use strict';") }
+    if esm { head.push("Object.defineProperty(exports, \"__esModule\", { value: true });") }
+    head.push(getters)
+    for item in imports {
+        if !item.code.is_empty() {
+            head.push(item.code)
+            if t[item.start].line > 1 {
+                lines[lines.len()-1] = (t[item.start].line-1).to_i64()
+                head.push("\n")
+                lines.push(0)
+            }
+        }
+    }
+    if uses && o.jsx == .Automatic {
+        let call = load_module(o,std.json.encode(runtime_name(o)),t[1])?
+        if o.dev { head.push("const {jsxDEV:_jsx,jsxDEV:_jsxs,Fragment:_Fragment}=$call;") }
+        else { head.push("const {jsx:_jsx,jsxs:_jsxs,Fragment:_Fragment}=$call;") }
+    }
+    head.push(body)
+    lines[lines.len()-1] = body_lines[0]
+    for k in 1..body_lines.len() { lines.push(body_lines[k]) }
+    ResultCode {text:head,esm,lines}
+}

@@ -1,0 +1,801 @@
+/// Tests on real files, and bundles that Node runs.
+namespace bp_bundle
+
+priv fn module_of(id: u64, path: str, code: str, move dep_ids: Vec<u64>) -> BundleModule {
+    BundleModule { id, rel_path: path.clone(), code: code.clone(), dep_ids }
+}
+
+/// Runs `source` with Node and answers what it printed. A script that throws fails the test with its
+/// error.
+priv fn run_node(dir: str, name: str, source: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError }
+{
+    let file = std.path.join(dir, name)
+    std.sys.write_text(file, source)?
+    let cmd = std.sys.command("node")
+    std.sys.arg(mut cmd, file)
+    std.sys.timeout(mut cmd, 30_000_000_000)
+    let ran = std.sys.Process.run_status(cmd)?
+    if ran.status != std.sys.Exit.Code(0) { fail std.sys.io(.Invalid, ran.stderr) }
+    ran.stdout
+}
+
+/// The lines of `text` from `start`, for comparing with a span.
+priv fn line_at(text: str, at: u64) -> str {
+    text.split("\n").get_cloned(at) ?? "<no line>"
+}
+
+priv fn put_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, bytes.to_vec())?
+}
+
+/// The error kind of a call that has to fail.
+priv fn error_kind(result: Result<(), std.sys.IoError>) -> str {
+    match result {
+        .Ok(_) => "ok",
+        .Err(e) => e.kind.message(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Runtime
+
+test "only a development prelude has hot code" {
+    let dev = metro_prelude(true)
+    let prod = metro_prelude(false)
+    for part in ["g.__DEV__ = !!installHot", "__METRO_GLOBAL_PREFIX__ = ''", "__BUNDLE_START_TIME__", "g.__d =", "g.__r = load", "g.__s = load", "reportFatalError"] {
+        assert dev.contains(part)
+        assert prod.contains(part)
+    }
+    for part in ["g.__accept =", "getModules", "$$RefreshReg$$", "$$RefreshSig$$"] {
+        assert dev.contains(part)
+        assert !prod.contains(part)
+    }
+    assert prod.ends_with("(globalThis,null);\n")
+    assert dev.ends_with(");\n")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Image headers
+
+priv fn png(width: u32, height: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"\x89PNG\r\n\x1a\n")
+    b.push_u32_be(13)
+    b.push_str("IHDR")
+    b.push_u32_be(width)
+    b.push_u32_be(height)
+    b.push_bytes(b"\x08\x06\x00\x00\x00")
+    b
+}
+
+/// With an `APP0` segment, fill bytes and a Huffman table before the frame.
+priv fn jpeg(marker: u8, width: u16, height: u16) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"\xff\xd8\xff\xe0\x00\x04\xff\xc0\xff\xff\xff\xc4\x00\x03\x00\xff")
+    b.push_byte(marker)
+    b.push_bytes(b"\x00\x0b\x08")
+    b.push_u16_be(height)
+    b.push_u16_be(width)
+    b.push_bytes(b"\x01\x01\x11\x00")
+    b
+}
+
+priv fn gif(version: str, width: u16, height: u16) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(version)
+    b.push_u16_le(width)
+    b.push_u16_le(height)
+    b
+}
+
+priv fn bmp(width: u32, height: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(54)
+    b.copy_from_str(0, "BM", 0, 2)
+    b.put_u32_le(14, 40)
+    b.put_u32_le(18, width)
+    b.put_u32_le(22, height)
+    b
+}
+
+priv fn webp(chunk: str, payload: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le((12 + payload.len()).to_u32())
+    b.push_str("WEBP")
+    b.push_str(chunk)
+    b.push_u32_le(payload.len().to_u32())
+    b.push_bytes(payload)
+    b
+}
+
+priv fn samples() -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    out.push(png(300, 200))
+    out.push(jpeg(0xC0, 300, 200))
+    out.push(jpeg(0xC1, 300, 200))
+    out.push(jpeg(0xC2, 300, 200))
+    out.push(gif("GIF87a", 300, 200))
+    out.push(gif("GIF89a", 300, 200))
+    out.push(bmp(300, 200))
+    // The top two bits of each number are a scale.
+    out.push(webp("VP8 ", b"\x00\x00\x00\x9d\x01\x2a\x2c\x41\xc8\x80"))
+    // 299 | 199 << 14
+    out.push(webp("VP8L", b"\x2f\x2b\xc1\x31\x00"))
+    out.push(webp("VP8X", b"\x00\x00\x00\x00\x2b\x01\x00\xc7\x00\x00"))
+    out
+}
+
+test "every image format tells its size" {
+    let want = Option.Some(ImageDimensions { width: 300, height: 200 })
+    for bytes in samples() { assert parse_image_dimensions(bytes, "png") == want }
+    // The bytes count, not the extension, which still has to be one of an image.
+    assert parse_image_dimensions(png(300, 200), ".JPG") == want
+    assert parse_image_dimensions(png(300, 200), "svg") is .None
+    assert parse_image_dimensions(png(300, 200), "") is .None
+}
+
+test "special headers" {
+    let top_down = parse_image_dimensions(bmp(7, 0xFFFF_FFF7), "bmp")
+    assert top_down == .Some(ImageDimensions { width: 7, height: 9 })
+    let lowest = parse_image_dimensions(bmp(7, 0x8000_0000), "bmp")
+    assert lowest == .Some(ImageDimensions { width: 7, height: 2147483648 })
+    assert parse_image_dimensions(bmp(0xFFFF_FFFF, 9), "bmp") is .None
+
+    let core = std.bytes.Bytes.zeroed(26)
+    core.copy_from_str(0, "BM", 0, 2)
+    core.put_u32_le(14, 12)
+    core.put_u16_le(18, 5)
+    core.put_u16_le(20, 6)
+    assert parse_image_dimensions(core, "bmp") == .Some(ImageDimensions { width: 5, height: 6 })
+
+    let xcode = std.bytes.Bytes.new()
+    xcode.push_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x04CgBI\x50\x00\x20\x02\x2b\xd5\xb3\x7f\x00\x00\x00\x0dIHDR")
+    xcode.push_u32_be(11)
+    xcode.push_u32_be(12)
+    assert parse_image_dimensions(xcode, "png") == .Some(ImageDimensions { width: 11, height: 12 })
+}
+
+test "broken images have no size and never trap" {
+    for bytes in samples() {
+        // Every format here ends within a few bytes of its size, so half of it has none.
+        for end in 0..bytes.len() {
+            let cut = parse_image_dimensions(bytes.view_of()[..end], "png")
+            assert cut is .None || (cut == .Some(ImageDimensions { width: 300, height: 200 }) && end > bytes.len() / 3)
+        }
+        // One damaged byte at a time.
+        for at in 0..bytes.len() {
+            for value in [0u8, 1, 0x7F, 0xFF] {
+                let damaged = std.bytes.Bytes.new()
+                damaged.push_bytes(bytes)
+                damaged.set(at, value)
+                let _ = parse_image_dimensions(damaged, "png")
+            }
+        }
+    }
+    assert parse_image_dimensions(png(0, 200), "png") is .None
+    assert parse_image_dimensions(gif("GIF89a", 300, 0), "gif") is .None
+    // The scan starts before any frame, a segment is too long, and one is shorter than its length.
+    assert parse_image_dimensions(b"\xff\xd8\xff\xda\x00\x04\x00\x00", "jpg") is .None
+    assert parse_image_dimensions(b"\xff\xd8\xff\xe0\xff\xff\x00\x00", "jpg") is .None
+    assert parse_image_dimensions(b"\xff\xd8\xff\xe0\x00\x00\x00\x00", "jpg") is .None
+    assert parse_image_dimensions(b"\xff\xd8\xff\xff\xff\xff", "jpg") is .None
+    assert parse_image_dimensions(b"plain text", "png") is .None
+}
+
+test "a WebP file with wrong lengths or flags has no size" {
+    let want = Option.Some(ImageDimensions { width: 300, height: 200 })
+    assert parse_image_dimensions(b"RIFF0000WEBPVP8X00000000000000", "webp") is .None
+    let lossy = webp("VP8 ", b"\x00\x00\x00\x9d\x01\x2a\x2c\x41\xc8\x80")
+    let lossless = webp("VP8L", b"\x2f\x2b\xc1\x31\x00")
+    let extended = webp("VP8X", b"\x3e\x00\x00\x00\x2b\x01\x00\xc7\x00\x00")
+    for good in [lossy, lossless, extended] {
+        assert parse_image_dimensions(good, "webp") == want
+        let riff = (good.len() - 8).to_u32()
+        let chunk = (good.len() - 20).to_u32()
+        for size in [0u32, 3, 4, 11, 12, riff - 1, riff + 1, 0xFFFF_FFFF] {
+            let bad = std.bytes.Bytes.new()
+            bad.push_bytes(good)
+            bad.put_u32_le(4, size)
+            assert parse_image_dimensions(bad, "webp") is .None
+        }
+        for size in [0u32, chunk - 1, chunk + 1, 0xFFFF_FFFF] {
+            let bad = std.bytes.Bytes.new()
+            bad.push_bytes(good)
+            bad.put_u32_le(16, size)
+            assert parse_image_dimensions(bad, "webp") is .None
+        }
+        // Bytes after the RIFF data do no harm, but they are not part of a chunk.
+        let longer = std.bytes.Bytes.new()
+        longer.push_bytes(good)
+        longer.push_str("tail")
+        assert parse_image_dimensions(longer, "webp") == want
+        longer.put_u32_le(16, chunk + 4)
+        assert parse_image_dimensions(longer, "webp") is .None
+    }
+    // Reserved flags, and a canvas with too many pixels.
+    assert parse_image_dimensions(webp("VP8X", b"\x01\x00\x00\x00\x2b\x01\x00\xc7\x00\x00"), "webp") is .None
+    assert parse_image_dimensions(webp("VP8X", b"\x80\x00\x00\x00\x2b\x01\x00\xc7\x00\x00"), "webp") is .None
+    assert parse_image_dimensions(webp("VP8X", b"\x00\x00\x01\x00\x2b\x01\x00\xc7\x00\x00"), "webp") is .None
+    assert parse_image_dimensions(webp("VP8X", b"\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff"), "webp") is .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Assets
+
+test "asset extensions" {
+    for path in ["a.png", "/x/b.JPG", "c@2x.jpeg", "d.webp", "e.gif", "f.bmp", "g.svg", "h.ttf", "i.otf", "j.mp4", "k.mp3", "l.wav", "m.woff", "n.woff2"] {
+        assert is_asset_ext(path)
+    }
+    for path in ["a.js", "png", ".png", "a.png/b", "a.pngx", "", "/", "b.json"] { assert !is_asset_ext(path) }
+}
+
+test "names lose a platform and a density" {
+    assert base_name("icon") == "icon"
+    assert base_name("icon@2x") == "icon"
+    assert base_name("icon@1.5x.ios") == "icon"
+    assert base_name("icon@2x.native") == "icon"
+    assert base_name("box") == "box"
+    assert base_name("icon@x") == "icon@x"
+    assert base_name("max2x") == "max2x"
+}
+
+test "assets pick a file for each density and platform" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bp-assets")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("app")?
+        let at = "$root/src/img"
+        put_bytes("$at/icon.png", png(10, 20))?
+        put_bytes("$at/icon.ios.png", png(11, 21))?
+        put_bytes("$at/icon.native.png", png(12, 22))?
+        put_bytes("$at/icon@1.5x.png", png(15, 30))?
+        put_bytes("$at/icon@2x.png", png(20, 40))?
+        put_bytes("$at/icon@2x.android.png", png(21, 41))?
+        put_bytes("$at/icon@3x.native.png", png(30, 60))?
+        for other in ["icon-big.png", "icon@0x.png", "icon@2.x.png", "icon@2x.web.png", "icons.png", "icon.jpg"] {
+            put_bytes("$at/$other", png(1, 1))?
+        }
+
+        let ios = resolve_asset("$at/icon.png", root, "ios")?
+        assert ios.files == ["$at/icon.ios.png", "$at/icon@1.5x.png", "$at/icon@2x.png", "$at/icon@3x.native.png"]
+        assert ios.scales == [1.0, 1.5, 2.0, 3.0]
+        assert ios.name == "icon" && ios.asset_type == "png"
+        assert ios.width == .Some(11.0) && ios.height == .Some(21.0)
+        assert ios.http_server_location == "/assets/src/img"
+        assert ios.file_system_location == at
+        let all = png(11, 21)
+        for bytes in [png(15, 30), png(20, 40), png(30, 60)] { all.push_bytes(bytes) }
+        assert ios.hash == std.enc.hex_str(std.crypto.sha256(all))
+
+        let android = resolve_asset("$at/icon@2x.png", root, "android")?
+        assert android.files == ["$at/icon.native.png", "$at/icon@1.5x.png", "$at/icon@2x.android.png", "$at/icon@3x.native.png"]
+        assert android.hash != ios.hash
+
+        // Only a 2x file: the size is half of its pixels.
+        put_bytes("$root/logo@2x.png", png(25, 40))?
+        let logo = resolve_asset("$root/logo.png", root, "ios")?
+        assert logo.width == .Some(12.5) && logo.height == .Some(20.0)
+        assert logo.http_server_location == "/assets"
+
+        put_bytes(dir.join("shared/font.ttf")?, "font")?
+        let font = resolve_asset(dir.join("shared/font.ttf")?, root, "ios")?
+        assert font.width is .None && font.http_server_location == "/assets/_up/shared"
+
+        let missing: Result<(), std.sys.IoError> = try { let _ = resolve_asset("$at/none.png", root, "ios")? }
+        assert error_kind(missing) == "No such file or directory"
+    }
+}
+
+priv fn asset_of(name: str, kind: str, location: str, move files: Vec<str>, move scales: Vec<f64>) -> AssetInfo {
+    AssetInfo {
+        name: name.clone(), asset_type: kind.clone(), width: .Some(12.5), height: .Some(20.0), files, scales,
+        hash: "abc", http_server_location: location.clone(), file_system_location: "/secret",
+    }
+}
+
+test "an asset module registers its descriptor" {
+    let js = asset_module_js(asset_of("i\"c", "png", "/assets/src", ["/secret/i.png"], [1.0, 1.5]))
+    assert js == "module.exports = require(\"react-native/Libraries/Image/AssetRegistry\").registerAsset({\"__packager_asset\":true,\"httpServerLocation\":\"/assets/src\",\"width\":12.5,\"height\":20,\"scales\":[1,1.5],\"hash\":\"abc\",\"name\":\"i\\\"c\",\"type\":\"png\"});"
+    let font = asset_of("f", "ttf", "/assets", [], [1.0])
+    font.width = .None
+    font.height = .None
+    assert !asset_module_js(font).contains("width")
+}
+
+test "copied assets are where iOS and Android look" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bp-copy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let files: Vec<str> = []
+        for i in 0..5 {
+            let file = dir.join("in/$i")?
+            put_bytes(file, "file $i")?
+            files.push(file)
+        }
+        let icon = asset_of("My-Icon", "png", "/assets/src/_up", files.slice(0, 5), [1.0, 1.5, 2.0, 3.0, 4.0])
+        let large = asset_of("large", "png", "/assets/src", files.slice(0, 2), [1.5, 4.0])
+        let font = asset_of("Font", "ttf", "/assets", files.slice(0, 2), [1.0, 2.0])
+        let assets: Vec<AssetInfo> = [icon.clone(), large, font]
+
+        let ios = dir.join("ios")?
+        copy_assets(assets, "ios", ios)?
+        assert std.sys.Fs.read_text("$ios/assets/src/_up/My-Icon.png")? == "file 0"
+        assert std.sys.Fs.read_text("$ios/assets/src/_up/My-Icon@3x.png")? == "file 3"
+        assert !std.sys.Fs.exists("$ios/assets/src/_up/My-Icon@1.5x.png")?
+        assert !std.sys.Fs.exists("$ios/assets/src/_up/My-Icon@4x.png")?
+        // Neither scale is for an iPhone, so the first above 3 stays.
+        assert std.sys.Fs.read_text("$ios/assets/src/large@4x.png")? == "file 1"
+        assert !std.sys.Fs.exists("$ios/assets/src/large@1.5x.png")?
+        assert !std.sys.Fs.exists("$ios/raw")?
+
+        let res = dir.join("res")?
+        copy_assets(assets, "android", res)?
+        let folders = ["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"]
+        for i in 0..5 {
+            assert std.sys.Fs.read_text("$res/drawable-${folders[i]}/src__up_myicon.png")? == "file $i"
+        }
+        assert std.sys.Fs.read_text("$res/raw/font.ttf")? == "file 1"
+        assert std.sys.Fs.read_text("$res/raw/keep.xml")? == "<resources xmlns:tools=\"http://schemas.android.com/tools\" tools:keep=\"@drawable/src__up_myicon,@drawable/src_large,@raw/font\" />\n"
+
+        // Android drops the dash, so these two have one name there.
+        let twin = asset_of("myicon", "png", "/assets/src/_up", files.slice(0, 1), [1.0])
+        assert copy_error([icon.clone(), twin], "android", dir.join("clash")?)? == "/assets/src/_up/My-Icon.png and /assets/src/_up/myicon.png are both drawable-mdpi/src__up_myicon on android"
+        assert copy_error([icon.clone(), icon], "ios", dir.join("clash")?)?.ends_with("are both assets/src/_up/My-Icon.png on ios")
+        copy_assets([], "android", dir.join("none")?)?
+        assert !std.sys.Fs.exists(dir.join("none")?)?
+    }
+}
+
+/// What `BundleError` says, or `ok`.
+priv fn copy_error(assets: Vec<AssetInfo>, platform: str, dest: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    copy_assets(assets, platform, dest) catch {
+        BundleError { message } => return message,
+        _ => ?,
+    }
+    "ok"
+}
+
+test "an extension does not tell Android resources apart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bp-clash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("in/file")?
+        put_bytes(file, "file")?
+        let png = asset_of("a-b", "png", "/assets", [file.clone()], [1.0])
+        let jpg = asset_of("ab", "jpg", "/assets", [file.clone()], [1.0])
+        let res = dir.join("res")?
+        assert copy_error([png.clone(), jpg.clone()], "android", res)? == "/assets/a-b.png and /assets/ab.jpg are both drawable-mdpi/ab on android"
+        assert !std.sys.Fs.exists("$res/drawable-mdpi/ab.jpg")?
+        let mp3 = asset_of("a-b", "mp3", "/assets", [file.clone()], [1.0])
+        let ttf = asset_of("ab", "ttf", "/assets", [file.clone()], [1.0])
+        assert copy_error([mp3.clone(), ttf], "android", dir.join("raw")?)? == "/assets/a-b.mp3 and /assets/ab.ttf are both raw/ab on android"
+        // `R.drawable.ab` and `R.raw.ab` are two resources, and iOS keeps the names as they are.
+        assert copy_error([png.clone(), mp3], "android", dir.join("both")?)? == "ok"
+        assert copy_error([png, jpg], "ios", dir.join("ios")?)? == "ok"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cache
+
+test "the cache returns what it stored and nothing damaged" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("bp-cache")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache = DiskCache { dir: dir.join("deep/cache")? }
+        let key: Vec<str> = ["ab", "c"]
+        let data: Vec<u8> = b"\x00\xffbody"
+        assert cache.get(key) is .None
+        cache.put(key, "older")?
+        cache.put(key, data)?
+        assert cache.get(key) == .Some(data.clone())
+        assert cache.get(["a", "bc"]) is .None
+        assert cache.get(["abc"]) is .None
+        cache.put([], "")?
+        assert cache.get([]) == .Some([])
+
+        // No temporary file stays, and only this user can read the entries.
+        assert std.sys.Fs.list(cache.dir)?.len() == 2
+        assert (std.sys.Fs.stat(cache.dir)?.mode & 0o777) == 0o700
+        let path = entry_path(cache, key_of(key))
+        assert (std.sys.Fs.stat(path)?.mode & 0o777) == 0o600
+
+        let good = std.sys.Fs.read(path)?
+        assert good.len() == 64 + data.len()
+        for at in 0..good.len() {
+            let bad = good.clone()
+            bad[at] = bad[at] ^ 1
+            std.sys.Fs.write_atomic(path, bad)?
+            assert cache.get(key) is .None
+            std.sys.Fs.write_atomic(path, good.slice(0, at))?
+            assert cache.get(key) is .None
+        }
+        std.sys.Fs.write(path, good)?
+        assert cache.get(key) == .Some(data)
+        // A valid entry under the name of another key.
+        std.sys.Fs.write(entry_path(cache, key_of(["x"])), good)?
+        assert cache.get(["x"]) is .None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Assembly
+
+test "the code of a module starts on the line after its wrapper" {
+    let m = module_of(7, "src/a\"b.js", "  first;\nlast; // comment", [3, 9])
+    let dev = wrap_module(m, true)?
+    assert dev == "__d(function(global, _$$$$_REQUIRE, _$$$$_IMPORT_DEFAULT, _$$$$_IMPORT_ALL, module, exports, _dependencyMap) {\n  first;\nlast; // comment\n}, 7, [3,9], \"src/a\\\"b.js\");"
+    assert wrap_module(m, false)?.ends_with("\n}, 7, [3,9]);")
+}
+
+test "line ends are those of JavaScript" {
+    assert count_line_ends("") == 0
+    assert count_line_ends("a\nb\r\nc\rd\r") == 4
+    assert count_line_ends("\u{2028}x\u{2029}\u{2027}") == 2
+}
+
+test "spans, order and importers of a bundle" {
+    let modules: Vec<BundleModule> = [
+        module_of(30, "unused.js", "unused", [10]),
+        module_of(20, "b.js", "b1\r\nb2\n\nb4", [10, 5]),
+        module_of(5, "index.js", "one", [10, 20, 10, 99]),
+        module_of(10, "a.js", "a1\na2", [20]),
+    ]
+    let opts = BundleOptions { source_map_url: .Some("index.map"), polyfills: ["var a = 1;\nvar b;", "c // end"] }
+    let out = assemble_bundle(modules, 5, opts)?
+    let ids: Vec<u64> = []
+    let line = out.prelude_lines
+    for span in out.spans {
+        ids.push(span.id)
+        assert span.start_line == line
+        line += span.line_count
+        assert line_at(out.code, span.start_line).starts_with("__d(function(global")
+        assert line_at(out.code, line - 1).starts_with("}, ${span.id}, [")
+    }
+    assert ids == [5, 10, 20, 30]
+    assert line_at(out.code, out.spans[0].start_line + 1) == "one"
+    assert line_at(out.code, out.spans[1].start_line + 2) == "a2"
+    assert line_at(out.code, out.spans[2].start_line + 4) == "b4"
+    assert out.spans[2].line_count == 6 && out.spans[2].rel_path == "b.js"
+    assert line_at(out.code, line) == "__r(5);"
+    assert out.code.ends_with("\n__r(5);\n//# sourceMappingURL=index.map\n")
+    assert out.prelude_lines == metro_prelude(true).split("\n").len() - 1 + 4 + 3
+    assert out.inverse_json == "{\"5\":[20],\"10\":[5,20,30],\"20\":[5,10],\"30\":[]}"
+
+    let alone = assemble_bundle([], 1, BundleOptions { dev: false })?
+    assert alone.spans.is_empty() && alone.inverse_json == "{}" && alone.code.ends_with("null);\n__r(1);\n")
+}
+
+test "hot modules are pairs of an ID and a wrapped module" {
+    let m = module_of(3, "a.js", "x = \"\\n\";", [1])
+    assert format_rattle_hot_modules([], true)? == "[]"
+    let text = format_rattle_hot_modules([m.clone(), module_of(4, "b.js", "", [])], true)?
+    let list = std.json.Cursor.new(text)
+    let .Some(first) = list.next_elem()? else { fail std.Malformed { at: 0 } }
+    assert first.next_elem()? is .Some(id) && id.as_u64()? == 3
+    assert first.next_elem()? is .Some(code) && code.as_str()? == wrap_module(m, true)?
+}
+
+test "IDs that JavaScript would round are refused" {
+    let max = 9007199254740991u64
+    let last = module_of(max, "last.js", "", [max])
+    assert wrap_module(last, false)?.ends_with("}, 9007199254740991, [9007199254740991]);")
+    assert assemble_bundle([last.clone()], max, BundleOptions {})?.code.ends_with("__r(9007199254740991);\n")
+    assert format_rattle_hot_modules([last.clone()], true)?.starts_with("[[9007199254740991,")
+
+    let said = "is above 9007199254740991, the largest integer that JavaScript keeps exact"
+    let own = module_of(max + 1, "own.js", "", [])
+    let dep = module_of(1, "dep.js", "", [2, max + 2])
+    for (bad, want) in [(own, "own.js: module ID 9007199254740992 $said"), (dep, "dep.js: dependency ID 9007199254740993 $said")] {
+        let wrapped = try { wrap_module(bad, true)? } catch { BundleError { message } => message }
+        assert wrapped == want
+        let whole = try { assemble_bundle([last.clone(), bad.clone()], max, BundleOptions {})?.code } catch { BundleError { message } => message }
+        assert whole == want
+        let hot = try { format_rattle_hot_modules([last.clone(), bad.clone()], true)? } catch { BundleError { message } => message }
+        assert hot == want
+    }
+    let entry = try { assemble_bundle([], max + 1, BundleOptions {})?.code } catch { BundleError { message } => message }
+    assert entry == "entry ID 9007199254740992 $said"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live bundles
+
+const CHECK: str = r#"
+const assert = require('node:assert/strict');
+"#
+
+@timeout(ms: 60000)
+test "Node runs a production bundle with cycles and both module systems" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("bp-live")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let modules: Vec<BundleModule> = [
+            module_of(0, "index.js", r#"
+const r = _$$_REQUIRE, ids = _dependencyMap;
+globalThis.result = {
+  even: r(ids[0]).even(10),
+  cjsDefault: _$$_IMPORT_DEFAULT(ids[2]).name,
+  cjsAll: _$$_IMPORT_ALL(ids[2]),
+  esmDefault: _$$_IMPORT_DEFAULT(ids[3]),
+  esmAll: _$$_IMPORT_ALL(ids[3]),
+  same: r(ids[3]) === _$$_IMPORT_ALL(ids[3]),
+  polyfilled: globalThis.fromPolyfill,
+  leaked: typeof hidden,
+  dev: __DEV__, env: process.env.NODE_ENV, prefix: __METRO_GLOBAL_PREFIX__, start: typeof __BUNDLE_START_TIME__,
+  runs: globalThis.runs,
+};"#, [1, 2, 3, 4]),
+            module_of(1, "even.js", r#"
+exports.early = true;
+const odd = _$$_REQUIRE(_dependencyMap[0]);
+exports.even = n => n === 0 || odd.odd(n - 1);"#, [2]),
+            // Sees the exports that `even.js` made before it asked for this module.
+            module_of(2, "odd.js", r#"
+globalThis.runs = (globalThis.runs || 0) + 1;
+const even = _$$_REQUIRE(_dependencyMap[0]);
+exports.sawEarly = even.early === true && even.even === undefined;
+exports.odd = n => n !== 0 && even.even(n - 1);"#, [1]),
+            module_of(3, "cjs.js", "module.exports = {name: 'cjs', extra: 1};", []),
+            module_of(4, "esm.js", "Object.defineProperty(exports, '__esModule', {value: true});\nexports.default = 'esm';\nexports.named = 2;", []),
+        ]
+        let opts = BundleOptions { dev: false, polyfills: ["const hidden = 1;\nglobal.fromPolyfill = hidden;"] }
+        let bundle = assemble_bundle(modules, 0, opts)?
+        let source = "${bundle.code}$CHECK"
+        source.push(r#"
+const cjs = {name: 'cjs', extra: 1};
+const {esmAll, ...rest} = result;
+assert.deepEqual(rest, {even: true, cjsDefault: 'cjs', cjsAll: {...cjs, default: cjs}, esmDefault: 'esm', same: true,
+  polyfilled: 1, leaked: 'undefined', dev: false, env: 'production', prefix: '', start: 'number', runs: 1});
+assert.equal(esmAll.named, 2);
+assert.equal(__r(2).sawEarly, true);
+assert.equal(__s(0), __r(0));
+assert.equal(globalThis.__accept, undefined);
+assert.equal(__r.getModules, undefined);
+assert.throws(() => __r(77), /Unknown module 77/);
+assert.throws(() => __d(() => {}, 1, []), /Duplicate module 1/);
+
+// The outermost module hands its error to ErrorUtils once, and inner ones pass it on.
+const fatal = [];
+globalThis.ErrorUtils = {reportFatalError: error => fatal.push(error.message)};
+__d(() => { throw Error('inner'); }, 50, []);
+__d((g, r) => { try { r(50); } catch (error) { g.caught = error.message; throw Error('outer'); } }, 51, []);
+assert.equal(__r(51), undefined);
+assert.equal(caught, 'inner');
+assert.deepEqual(fatal, ['outer']);
+process.stdout.write('production ok');
+"#)
+        assert run_node(dir.path(), "prod.js", source)? == "production ok"
+    }
+}
+
+@timeout(ms: 60000)
+test "Node swaps the modules of a running development bundle" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("bp-live")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let modules: Vec<BundleModule> = [
+            module_of(0, "index.js", "global.entryRuns = (global.entryRuns || 0) + 1;\n_$$$$_REQUIRE(_dependencyMap[0]);\n_$$$$_REQUIRE(_dependencyMap[1]);\n_$$$$_REQUIRE(_dependencyMap[2]);", [1, 3, 5]),
+            module_of(1, "screen.js", r#"
+global.seen = (global.seen || []).concat(module.hot.data ? module.hot.data.kept : 'first');
+const value = _$$_REQUIRE(_dependencyMap[0]).value;
+global.shown = value;
+module.hot.dispose(data => { data.kept = 'kept ' + value; });
+module.hot.accept(() => { global.accepted = (global.accepted || 0) + 1; });"#, [2]),
+            module_of(2, "value.js", "exports.value = 'old';", []),
+            // A cycle without a boundary.
+            module_of(3, "left.js", "_$$$$_REQUIRE(_dependencyMap[0]);", [4]),
+            module_of(4, "right.js", "_$$$$_REQUIRE(_dependencyMap[0]);", [3]),
+            module_of(5, "where.js", "\n\nexports.stack = Error('here').stack;", []),
+        ]
+        let bundle = assemble_bundle(modules, 0, BundleOptions {})?
+        let update = format_rattle_hot_modules([module_of(2, "value.js", "exports.value = _$$$$_REQUIRE(_dependencyMap[0]).fresh; // new", [9])], true)?
+        let added = format_rattle_hot_modules([module_of(9, "fresh.js", "exports.fresh = 'new';", [])], true)?
+        let bad = format_rattle_hot_modules([module_of(2, "value.js", "throw Error('broken edit');", [])], true)?
+        let where = 0u64
+        for span in bundle.spans { if span.id == 5 { where = span.start_line } }
+
+        let source = "${bundle.code}$CHECK"
+        source.push("const inverse = ${bundle.inverse_json}, update = $update, added = $added, bad = $bad, where = $where;\n")
+        source.push(r#"
+assert.equal(__DEV__, true);
+assert.equal(process.env.NODE_ENV, 'development');
+assert.equal(typeof $RefreshReg$, 'function');
+assert.equal($RefreshSig$()('type'), 'type');
+assert.equal(__r.getModules().size, 6);
+assert.equal(__r.getModules().get(1).name, 'screen.js');
+assert.equal(shown, 'old');
+// Lines of a stack count from 1. The code starts one line below its span, and throws on its third.
+assert.equal(Number(/dev\.js:(\d+):/.exec(__r(5).stack)[1]), where + 1 + 1 + 2);
+
+function apply(modules, parents) {
+  let answer;
+  for (const [id, code] of modules) {
+    Function('__d', code)((factory, own, deps) => {
+      assert.equal(own, id);
+      answer = __accept(id, factory, deps, parents);
+    });
+  }
+  return answer;
+}
+for (const [, code] of added) Function('__d', code)(__d);
+const before = __r(2);
+assert.equal(apply(update, inverse), true);
+assert.equal(shown, 'new');
+assert.equal(__r(2).value, 'new');
+assert.notEqual(__r(2), before);
+assert.deepEqual(seen, ['first', 'kept old']);
+assert.equal(accepted, 1);
+assert.equal(entryRuns, 1);
+
+// Reload: a cycle, the entry, an unknown module and a missing importer.
+const nothing = () => {};
+assert.equal(__accept(4, nothing, [], inverse), false);
+assert.equal(__accept(0, nothing, [], inverse), false);
+assert.equal(__accept(77, nothing, [], inverse), false);
+assert.equal(__accept(2, nothing, [], {}), false);
+assert.equal(__r(2).value, 'new');
+assert.deepEqual(seen, ['first', 'kept old']);
+
+// An edit that throws reaches the caller, and the failed module then needs a reload.
+assert.throws(() => apply(bad, inverse), /broken edit/);
+assert.equal(apply(update, inverse), false);
+
+// A parent ran with the exports of a module that accepted itself. Once the module no longer does,
+// only a reload brings the parent up to date.
+const self = value => (g, r, d, a, m, e) => { e.value = value; m.hot.accept(); };
+__d(self(1), 70, [], 'self.js');
+__d((g, r) => { g.held = r(70).value; }, 71, [70], 'holder.js');
+__r(71);
+const above = {70: [71], 71: []};
+assert.equal(__accept(70, self(2), [], above), true);
+assert.equal(__accept(70, (g, r, d, a, m, e) => { e.value = 3; }, [], above), false);
+assert.equal(__r(70).value, 3);
+assert.equal(held, 1);
+
+// A module whose exports are all components is a boundary by itself.
+let refreshed = 0;
+const registered = [];
+globalThis.__ReactRefresh = {
+  isLikelyComponentType: value => typeof value === 'function',
+  register: (type, name) => registered.push(name),
+  createSignatureFunctionForTransform: () => type => type,
+  performReactRefresh: () => { refreshed++; },
+};
+const component = (g, r, d, a, m, e) => { e.Button = () => 'button'; };
+__d(component, 60, [], 'button.js');
+__d((g, r) => { g.appRuns = (g.appRuns || 0) + 1; r(60); }, 61, [60], 'app.js');
+__r(61);
+assert.equal(__accept(60, (g, r, d, a, m, e) => { e.Button = () => 'pressed'; }, [], {60: [61], 61: []}), true);
+assert.equal(__r(60).Button(), 'pressed');
+assert.equal(appRuns, 1);
+assert.deepEqual(registered, ['rp:60:Button', 'rp:60:Button']);
+// It stays one when it called `accept` too and then stops, but not when its exports were no
+// components before.
+const button = (g, r, d, a, m, e) => { e.Button = () => 'both'; };
+assert.equal(__accept(60, (g, r, d, a, m, e) => { button(g, r, d, a, m, e); m.hot.accept(); }, [], {60: [61], 61: []}), true);
+assert.equal(__accept(60, button, [], {60: [61], 61: []}), true);
+__d(self(1), 72, [], 'turned.js');
+__r(72);
+assert.equal(__accept(72, button, [], {72: [71], 71: []}), false);
+registered.length = 2;
+// Other exports than before need a reload.
+assert.equal(__accept(60, (g, r, d, a, m, e) => { e.Link = () => 'link'; }, [], {60: [61], 61: []}), false);
+setTimeout(() => {
+  assert.equal(refreshed, 1);
+  process.stdout.write('hot swap ok');
+}, 20);
+"#)
+        assert run_node(dir.path(), "dev.js", source)? == "hot swap ok"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hermes
+
+/// A compiler that counts its runs and writes `head` before the input. It takes the arguments of
+/// `hermesc`, with the output and the input last.
+priv fn fake_hermesc(path: str, head: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let script: str = "#!/bin/sh\necho \"$$*\" >> \"$$0.log\"\nfor last; do :; done\nif grep -q bad \"$$last\"; then echo 'app.js:1:1: error: bad code' >&2; exit 2; fi\nwhile [ \"$$1\" != -out ]; do [ \"$$1\" = -output-source-map ] && map=1; shift; done\n"
+    script.push("{ printf '$head'; cat \"$$last\"; } > \"$$2\"\n[ -z \"$$map\" ] || echo '{\"version\":3}' > \"$$2.map\"\n")
+    put_bytes(path, script)?
+    let fd = std.sys.Fs.open(path, .Read)?
+    let changed = try std.sys.set_file_mode(fd, 0o755)
+    std.sys.close_quiet(move fd)
+    changed?
+}
+
+const MAGIC_TEXT: str = r"\306\037\274\003\301\003\031\037"
+
+test "the magic number is the start of the file" {
+    assert is_bytecode(b"\xc6\x1f\xbc\x03\xc1\x03\x19\x1f")
+    assert is_bytecode(b"\xc6\x1f\xbc\x03\xc1\x03\x19\x1fmore")
+    assert !is_bytecode(b"\xc6\x1f\xbc\x03\xc1\x03\x19")
+    assert !is_bytecode(b"\x1f\x19\x03\xc1\x03\xbc\x1f\xc6")
+    assert !is_bytecode([])
+}
+
+test "a cache entry that is not bytecode is ignored" {
+    let code: Vec<u8> = b"\xc6\x1f\xbc\x03\xc1\x03\x19\x1f!"
+    let entry = std.bytes.Bytes.into_vec(pack(code, "map"))
+    assert unpack(entry, true) is .Some(whole) && whole.bytecode == code && whole.source_map == .Some("map") && whole.cached
+    assert unpack(entry, false) is .Some(bare) && bare.source_map is .None
+    assert unpack(entry.slice(0, 16), true) is .None
+    assert unpack([1, 2], true) is .None
+    assert unpack(std.bytes.Bytes.into_vec(pack("text only", "")), false) is .None
+    assert unpack(b"\xff\xff\xff\xff\xff\xff\xff\xff\xc6\x1f\xbc\x03\xc1\x03\x19\x1f", false) is .None
+}
+
+@timeout(ms: 60000)
+test "the compiler of the app runs once for the same code" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("bp-hermes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("app")?
+        assert find_hermesc(root) is .None
+        let none: Result<(), std.sys.IoError> = try { let _ = compile_hermes("x", HermesOptions { project_root: root.clone() })? }
+        assert error_kind(none) == "No such file or directory"
+
+        let bin = if std.os.target() is .MacOs { "osx-bin" } else { "linux64-bin" }
+        let older = "$root/node_modules/react-native/sdks/hermesc/$bin/hermesc"
+        let own = "$root/node_modules/hermes-compiler/hermesc/$bin/hermesc"
+        fake_hermesc(older, "wrong")?
+        assert find_hermesc(root) == .Some(older.clone())
+        fake_hermesc(own, MAGIC_TEXT)?
+        assert find_hermesc(root) == .Some(own.clone())
+
+        let opts = HermesOptions { project_root: root.clone(), emit_map: true, cache_dir: .Some(dir.join("cache")?) }
+        let first = compile_hermes("code", opts)?
+        let second = compile_hermes("code", opts)?
+        assert !first.cached && second.cached
+        assert is_bytecode(first.bytecode) && first.bytecode == second.bytecode
+        assert std.bytes.ends_with(first.bytecode, "code")
+        assert first.source_map == .Some("{\"version\":3}\n") && second.source_map == first.source_map
+        let compact = compile_hermes("code", HermesOptions { compact: true, emit_map: false, ..opts.clone() })?
+        assert !compact.cached && compact.source_map is .None
+        assert !compile_hermes("other", opts)?.cached
+        assert !compile_hermes("code", HermesOptions { project_root: root.clone() })?.cached
+
+        let runs = std.sys.Fs.read_text("$own.log")?.trim().split("\n")
+        assert runs.len() == 4
+        assert runs[0].starts_with("-w -O -emit-binary -output-source-map -out ")
+        assert runs[1].starts_with("-w -O -emit-binary -g0 -out ")
+        for run in runs {
+            let words = run.split(" ")
+            assert !std.sys.Fs.exists(std.path.parent(words[words.len() - 1])?)?
+        }
+
+        // Another compiler makes other bytecode, so the cache does not answer for it.
+        let other = HermesOptions { hermesc_path: .Some(older), ..opts.clone() }
+        let refused: Result<(), std.sys.IoError> = try { let _ = compile_hermes("code", other)? }
+        assert refused is .Err(header) && header.path.ends_with("invalid Hermes bytecode header")
+        let bad: Result<(), std.sys.IoError> = try { let _ = compile_hermes("bad", opts)? }
+        assert bad is .Err(e) && e.kind is .Invalid && e.path.ends_with("code(2): app.js:1:1: error: bad code")
+    }
+}
+
+/// `BP_TEST_HERMESC` names a real compiler.
+@timeout(ms: 60000)
+test "a real Hermes compiler takes an assembled bundle" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live } {
+        let bundles: Vec<AssembledBundle> = []
+        for dev in [true, false] {
+            bundles.push(assemble_bundle([module_of(0, "index.js", "print('hello');", [])], 0, BundleOptions { dev })?)
+        }
+        assert bundles[0].prelude_lines > bundles[1].prelude_lines
+        let .Some(compiler) = std.sys.Env.var("BP_TEST_HERMESC") else {
+            std.r#test.skip("BP_TEST_HERMESC is not set")
+            return
+        }
+        let dir = std.r#test.TempDir.with_prefix("bp-hermes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for bundle in bundles {
+            let opts = HermesOptions { project_root: "/", hermesc_path: .Some(compiler.clone()), emit_map: true, cache_dir: .Some(dir.path()) }
+            let made = compile_hermes(bundle.code, opts)?
+            assert is_bytecode(made.bytecode) && !made.cached
+            assert (made.source_map ?? "").contains("\"mappings\"")
+            assert compile_hermes(bundle.code, opts)?.cached
+        }
+    }
+}

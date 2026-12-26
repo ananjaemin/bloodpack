@@ -1,6 +1,7 @@
 /// Native CLI entrypoint for Bloodpack. Wire-compatible with Rattlepack's native binary
 /// (`resolve`, `batch`, `stream`, `observe`, `watch-stream`, `graph-core`, `link`, `check`)
-/// plus Phase 2 native commands (`extract`, `watch`, `daemon`, `serve`).
+/// plus Phase 2 native commands (`extract`, `watch`, `daemon`, `serve`) and the Phase 3 bundler
+/// (`bundle`, and real bundles in `serve`).
 namespace bloodpack
 
 /// Maximum size of a single `check` input table header+body (256 MiB) to guard against
@@ -20,7 +21,7 @@ priv fn write_line(text: str) needs { std.sys.Host } fails { std.sys.IoError } {
     write_out_safe(out)?
 }
 
-priv fn drain_warnings(mut s: bp_resolver.Session) needs { std.sys.Host } {
+priv fn drain_warnings(mut s: bp_resolver.Session) needs { std.sys.Stdio } {
     for text in s.take_warnings() {
         std.sys.Stdio.eprintln(text)
     }
@@ -577,12 +578,218 @@ priv fn run_daemon(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host } {
     2
 }
 
+priv const BUNDLE_USAGE: str = "Usage: bloodpack bundle ENTRY [--platform ios|android] [--dev|--prod] [--jsx classic|automatic] [--root DIR] [--out FILE] [--sourcemap-out FILE] [--sourcemap-url URL] [--assets-dest DIR] [--hermes] [--hermesc PATH] [--cache-dir DIR]"
+
+/// The arguments of `bundle`. A path that is not absolute starts at the working directory, but
+/// `entry` starts at `root`.
+priv struct BundleArgs {
+    entry: str = ""
+    root: str = "."
+    platform: str = "ios"
+    dev: bool = true
+    jsx: bp_transform.JsxRuntime = .Classic
+    out: Option<str> = .None
+    sourcemap_out: Option<str> = .None
+    sourcemap_url: Option<str> = .None
+    assets_dest: Option<str> = .None
+    hermes: bool = false
+    hermesc: Option<str> = .None
+    cache_dir: Option<str> = .None
+}
+
+priv struct UsageError { message: str }
+
+priv fn parse_jsx(value: str) -> Option<bp_transform.JsxRuntime> {
+    match value {
+        "classic" => .Some(.Classic),
+        "automatic" => .Some(.Automatic),
+        _ => .None,
+    }
+}
+
+priv fn parse_bundle_args(args: Vec<str>) -> BundleArgs fails { UsageError } {
+    let a = BundleArgs {}
+    let i: u64 = 1
+    while i < args.len() {
+        let name = args[i].clone()
+        i += 1
+        match name {
+            "--dev" => { a.dev = true; continue },
+            "--prod" => { a.dev = false; continue },
+            "--hermes" => { a.hermes = true; continue },
+            _ => {},
+        }
+        if !name.starts_with("--") {
+            if !a.entry.is_empty() { fail UsageError { message: "Unexpected argument: $name" } }
+            a.entry = name
+            continue
+        }
+        if i == args.len() { fail UsageError { message: "Unknown option or missing value: $name" } }
+        let value = args[i].clone()
+        i += 1
+        match name {
+            "--root" => a.root = value,
+            "--out" => a.out = .Some(value),
+            "--sourcemap-out" => a.sourcemap_out = .Some(value),
+            "--sourcemap-url" => a.sourcemap_url = .Some(value),
+            "--assets-dest" => a.assets_dest = .Some(value),
+            "--hermesc" => a.hermesc = .Some(value),
+            "--cache-dir" => a.cache_dir = .Some(value),
+            "--platform" => {
+                if value != "ios" && value != "android" { fail UsageError { message: "--platform must be ios or android" } }
+                a.platform = value
+            },
+            "--jsx" => {
+                let .Some(jsx) = parse_jsx(value) else { fail UsageError { message: "--jsx must be classic or automatic" } }
+                a.jsx = jsx
+            },
+            _ => fail UsageError { message: "Unknown option: $name" },
+        }
+    }
+    if a.entry.is_empty() { fail UsageError { message: BUNDLE_USAGE.clone() } }
+    if a.hermes && a.out.is_none() { fail UsageError { message: "--hermes needs --out FILE, because bytecode is not text" } }
+    if !a.hermes && a.hermesc.is_some() { fail UsageError { message: "--hermesc needs --hermes" } }
+    a
+}
+
+/// `--cache-dir` as an absolute path. `DiskCache` cannot make a relative one without a parent.
+priv fn cache_path(cwd: str, dir: Option<str>) -> Option<str> {
+    let .Some(path) = dir else { return .None }
+    .Some(bp_resolver.normalize(if path.starts_with("/") { path.clone() } else { "$cwd/$path" }))
+}
+
+/// Writes a file, and makes the directories above it.
+priv fn write_output(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.Fs.write(path, bytes.to_vec())?
+}
+
+/// Builds and writes what `a` asks for, and answers with the summary of it.
+priv fn bundle_to_outputs(a: BundleArgs) needs { std.sys.Host } fails { AppBuildError, bp_bundle.BundleError, std.sys.IoError } {
+    let started = std.perf.now_ns()
+    let root = std.sys.Fs.resolve(a.root)?
+    let cache_dir = cache_path(std.sys.Fs.resolve(".")?, a.cache_dir)
+    let entry_abs = bp_resolver.normalize(if a.entry.starts_with("/") { a.entry.clone() } else { "$root/${a.entry}" })
+    let url = a.sourcemap_url.clone()
+    if url.is_none() && a.sourcemap_out is .Some(file) { url = .Some(std.path.file_name(file) ?? file.clone()) }
+    let built = build_bundle(BuildOptions {
+        root: root.clone(),
+        entry_abs,
+        entry_rel: a.entry.clone(),
+        platform: a.platform.clone(),
+        dev: a.dev,
+        jsx: a.jsx,
+        source_map_url: url,
+        cache_dir: cache_dir.clone(),
+    })?
+    if a.assets_dest is .Some(dir) { bp_bundle.copy_assets(built.assets, a.platform, dir)? }
+    let source_map = built.source_map.clone()
+    let size = built.code.len()
+    if a.hermes {
+        let compiled = bp_bundle.compile_hermes(built.code, bp_bundle.HermesOptions {
+            project_root: root,
+            hermesc_path: a.hermesc.clone(),
+            compact: !a.dev,
+            emit_map: a.sourcemap_out.is_some(),
+            cache_dir: cache_dir.clone(),
+        })?
+        size = compiled.bytecode.len()
+        if compiled.source_map is .Some(bytecode_map) {
+            let composed = bp_sourcemap.compose_maps(built.source_map, bytecode_map)
+            let .Some(map) = composed else { fail build_error("Hermes wrote a source map that cannot be read") }
+            source_map = map.clone()
+        }
+        if a.out is .Some(file) { write_output(file, compiled.bytecode)? }
+    } else if a.out is .Some(file) {
+        write_output(file, built.code)?
+    } else {
+        write_out_safe(built.code)?
+    }
+    if a.sourcemap_out is .Some(file) { write_output(file, source_map)? }
+    if a.out.is_some() {
+        let ms = (std.perf.now_ns() - started) / 1_000_000
+        std.sys.Stdio.eprintln("{\"ok\":true,\"modules\":${built.module_count},\"assets\":${built.assets.len()},\"bytes\":$size,\"hermes\":${a.hermes},\"ms\":$ms}")
+    }
+}
+
+priv fn run_bundle(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let a = parse_bundle_args(args) catch {
+        UsageError { message } => {
+            std.sys.Stdio.eprintln(message)
+            return 2
+        }
+    }
+    try {
+        bundle_to_outputs(a)?
+        0
+    } catch {
+        AppBuildError { message } | bp_bundle.BundleError { message } => {
+            std.sys.Stdio.eprintln(message)
+            1
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("$path: ${kind.message()}")
+            1
+        },
+    }
+}
+
+/// The one app that `serve` bundles, and the build that its clients have.
+priv struct LiveApp {
+    options: BuildOptions
+    state: BuildState
+    /// The modules of revision `revision`. Before the first build that works, there are none and the
+    /// revision is 0.
+    modules: Map<u64, bp_bundle.BundleModule>
+    revision: u64
+    error: Option<str>
+}
+
+/// Builds the app and tells the clients what changed: an update, an error, the end of an error, or
+/// nothing.
+priv fn LiveApp.refresh(mut app: LiveApp, mut server: bp_hmr.HmrServer) needs { std.sys.Host } {
+    let entry = app.options.entry_rel.clone()
+    let platform = app.options.platform.clone()
+    let built = rebuild_bundle(app.options, mut app.state) catch {
+        AppBuildError { message } => {
+            // One edit can arrive as several changes, and the app shows the error already.
+            if app.error is .Some(known) && known == message { return }
+            let _ = server.publish_error(platform, entry, "BuildError", message)
+            app.error = .Some(message)
+            return
+        }
+    }
+    let diff = diff_modules(app.modules, built.modules)
+    let base = app.revision
+    // Only an edit that reaches the app makes a revision. The build itself does not name one.
+    if base == 0 || !diff.is_empty() { app.revision += 1 }
+    let revision = "${app.revision}"
+    // It fails only for an ID that `assemble_bundle` refuses too, and that one has passed.
+    let added = bp_bundle.format_rattle_hot_modules(diff.added, app.options.dev) ?? ""
+    let modified = bp_bundle.format_rattle_hot_modules(diff.modified, app.options.dev) ?? ""
+    let failed = app.error.is_some()
+    app.error = .None
+    let BuiltBundle { code, source_map, inverse_json, modules, .. } = built
+    code.push("//# sourceMappingURL=/$entry.map?platform=$platform&revision=$revision\n")
+    // Also without a revision: an edit of a type changes the sources in the map and no code.
+    server.store.set_bundle(platform, entry, move code, move source_map, revision)
+    if base != 0 && !diff.is_empty() {
+        let _ = server.publish_update(platform, entry, "$base", revision, added, modified, std.json.encode(diff.deleted), inverse_json)
+    } else if failed {
+        let _ = server.clear_error(platform, entry)
+    }
+    app.modules = index_modules(modules)
+}
+
 priv fn run_serve(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host, std.os.Libc } {
     let root: str = cwd.clone()
     let host: str = "127.0.0.1"
     let port: u16 = 8081
     let entry: Option<str> = .None
     let platform: str = "ios"
+    let jsx: bp_transform.JsxRuntime = .Classic
+    let cache_dir: Option<str> = .None
     let i: u64 = 1
     while i < args.len() {
         if args[i] == "--root" && i + 1 < args.len() {
@@ -611,6 +818,16 @@ priv fn run_serve(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host, std.os.L
         } else if args[i] == "--platform" && i + 1 < args.len() {
             platform = args[i + 1].clone()
             i += 2
+        } else if args[i] == "--jsx" && i + 1 < args.len() {
+            let .Some(runtime) = parse_jsx(args[i + 1]) else {
+                std.sys.Stdio.eprintln("--jsx must be classic or automatic")
+                return 2
+            }
+            jsx = runtime
+            i += 2
+        } else if args[i] == "--cache-dir" && i + 1 < args.len() {
+            cache_dir = .Some(args[i + 1].clone())
+            i += 2
         } else {
             std.sys.Stdio.eprintln("Unknown option: ${args[i]}")
             return 2
@@ -637,20 +854,25 @@ priv fn run_serve(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host, std.os.L
         return 1
     }
     defer bp_watch.ProjectWatcher.close(move watcher)
-    let session = bp_watch.DaemonSession.new(bp_watch.SessionConfig {})
+    // One app, or none without `--entry`.
+    let apps: Vec<LiveApp> = []
     if entry is .Some(entry_rel) {
-        let abs_entry = bp_resolver.normalize("${resolved_root}/${entry_rel}")
-        let req = bp_watch.BuildRequest { entry: abs_entry, platform: platform.clone() }
-        match (try session.build(req, extract_raw_deps)) {
-            .Ok(snapshot) => {
-                if session.revision() is .Some(r) {
-                    server.store.set_bundle(platform, entry_rel, move snapshot, "{}", "${r}")
-                }
-            }
-            .Err(bp_watch.BuildError { message }) => {
-                let _ = server.publish_error(platform, entry_rel, "BuildError", message)
-            }
+        let app = LiveApp {
+            options: BuildOptions {
+                root: resolved_root.clone(),
+                entry_abs: bp_resolver.normalize("${resolved_root}/${entry_rel}"),
+                entry_rel: entry_rel.clone(),
+                platform,
+                jsx,
+                cache_dir: cache_path(cwd, cache_dir),
+            },
+            state: BuildState.new(),
+            modules: Map.new(),
+            revision: 0,
+            error: .None,
         }
+        app.refresh(mut server)
+        apps.push(app)
     }
     let .Ok(_) = (try write_line("{\"ready\":true,\"host\":\"${host}\",\"port\":${bound},\"root\":\"${resolved_root}\"}")) else {
         return 1
@@ -660,43 +882,8 @@ priv fn run_serve(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host, std.os.L
         let .Ok(changes) = (try watcher.poll_changes(10)) else {
             return 1
         }
-        if !changes.is_empty() && entry is .Some(entry_rel) {
-            let prev_rev = session.revision()
-            let changed_paths: Vec<str> = []
-            let had_overflow = false
-            for c in changes {
-                if c.kind == .Overflow {
-                    had_overflow = true
-                } else {
-                    changed_paths.push(c.path.clone())
-                }
-            }
-            let abs_entry = bp_resolver.normalize("${resolved_root}/${entry_rel}")
-            let req = bp_watch.BuildRequest {
-                entry: abs_entry,
-                platform: platform.clone(),
-                since: prev_rev,
-                changed: if had_overflow { [] } else { move changed_paths },
-                explicit: !had_overflow,
-            }
-            match (try session.build(req, extract_raw_deps)) {
-                .Ok(delta_or_snap) => {
-                    let next_rev = session.revision()
-                    if next_rev != prev_rev && next_rev is .Some(nr) {
-                        let rev_s = "${nr}"
-                        let base_s: str = match prev_rev {
-                            .Some(pr) => "${pr}",
-                            .None => "0",
-                        }
-                        server.store.set_bundle(platform, entry_rel, delta_or_snap.clone(), "{}", rev_s)
-                        let _ = server.publish_update(platform, entry_rel, base_s, rev_s, "[]", "[${delta_or_snap}]", "[]")
-                    }
-                }
-                .Err(bp_watch.BuildError { message }) => {
-                    let _ = server.publish_error(platform, entry_rel, "BuildError", message)
-                }
-            }
-        }
+        if changes.is_empty() { continue }
+        for app in mut apps { app.refresh(mut server) }
     }
     0
 }
@@ -704,7 +891,7 @@ priv fn run_serve(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host, std.os.L
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
     if args.len() == 0 {
-        std.sys.Stdio.eprintln("Usage: bloodpack resolve|batch|stream|observe|watch-stream|graph-core|link|check|extract|watch|daemon|serve ...")
+        std.sys.Stdio.eprintln("Usage: bloodpack resolve|batch|stream|observe|watch-stream|graph-core|link|check|extract|watch|daemon|bundle|serve ...")
         return 2
     }
     let cmd = args[0]
@@ -713,6 +900,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     if cmd == "graph-core" { return run_graph_core(args) }
     if cmd == "extract" { return run_extract(args) }
     if cmd == "watch" { return provide { std.os.Libc } { run_watch(args) } }
+    if cmd == "bundle" { return run_bundle(args) }
     let .Ok(cwd) = (try std.sys.Fs.resolve(".")) else { return 1 }
     if cmd == "daemon" { return run_daemon(args, cwd) }
     if cmd == "serve" { return provide { std.os.Libc } { run_serve(args, cwd) } }

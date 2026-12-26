@@ -3,5 +3,6 @@ Package {
     caps: [.Clock, .Fs, .Net, .Random]
     deps: [
         Dep { name: "bp_resolver", caps: [.Fs] }
+        Dep { name: "bp_sourcemap", caps: [] }
     ]
 }

@@ -1,0 +1,385 @@
+/// Images, fonts and other files that JavaScript names. Port of Rattlepack's `standalone/assets.cjs`,
+/// with SHA-256 for the content hash.
+namespace bp_bundle
+
+@derive(Copy, Eq)
+pub struct ImageDimensions {
+    pub width: u64
+    pub height: u64
+}
+
+/// One asset with all its densities. `files[i]` is the file for `scales[i]`, and the scales ascend.
+/// `width` and `height` are the size at scale 1, for the images that `parse_image_dimensions` reads.
+pub struct AssetInfo {
+    pub name: str
+    pub asset_type: str
+    pub width: Option<f64>
+    pub height: Option<f64>
+    pub files: Vec<str>
+    pub scales: Vec<f64>
+    pub hash: str
+    pub http_server_location: str
+    pub file_system_location: str
+}
+
+// ---------------------------------------------------------------------------------------------
+// Image headers
+
+priv fn has_at(bytes: [u8], at: u64, text: str) -> bool {
+    at <= bytes.len() && text.len() <= bytes.len() - at && std.bytes.eq(bytes[at..at + text.len()], text)
+}
+
+priv fn sized(width: u64, height: u64) -> Option<ImageDimensions> {
+    if width == 0 || height == 0 { .None } else { .Some(ImageDimensions { width, height }) }
+}
+
+/// The first chunk is `IHDR`, except in the PNG files that Xcode makes, where `CgBI` stands before it.
+priv fn png_size(b: [u8]) -> Option<ImageDimensions> {
+    let at: u64 = if has_at(b, 12, "CgBI") { 28 } else { 12 }
+    if !has_at(b, at, "IHDR") || b.len() < at + 12 { return .None }
+    sized(std.bytes.load_u32_be(b, at + 4).to_u64(), std.bytes.load_u32_be(b, at + 8).to_u64())
+}
+
+/// Walks the segments to the first start of frame.
+priv fn jpeg_size(b: [u8]) -> Option<ImageDimensions> {
+    let at: u64 = 2
+    loop {
+        if at >= b.len() || b[at] != 0xFF { return .None }
+        // Any number of fill bytes may stand before a marker.
+        while at < b.len() && b[at] == 0xFF { at += 1 }
+        if at >= b.len() { return .None }
+        let marker = b[at]
+        at += 1
+        if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) { continue }
+        // The scan or the end of the image came first.
+        if marker == 0xD9 || marker == 0xDA || b.len() - at < 2 { return .None }
+        let size = std.bytes.load_u16_be(b, at).to_u64()
+        if size < 2 || size > b.len() - at { return .None }
+        // 0xC4, 0xC8 and 0xCC are tables, not frames.
+        if marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC {
+            if size < 7 { return .None }
+            return sized(std.bytes.load_u16_be(b, at + 5).to_u64(), std.bytes.load_u16_be(b, at + 3).to_u64())
+        }
+        at += size
+    }
+}
+
+priv fn gif_size(b: [u8]) -> Option<ImageDimensions> {
+    if b.len() < 10 { return .None }
+    sized(std.bytes.load_u16_le(b, 6).to_u64(), std.bytes.load_u16_le(b, 8).to_u64())
+}
+
+/// A negative height means that the rows run from top to bottom.
+priv fn bmp_size(b: [u8]) -> Option<ImageDimensions> {
+    if b.len() < 26 { return .None }
+    let header = std.bytes.load_u32_le(b, 14)
+    if header == 12 { return sized(std.bytes.load_u16_le(b, 18).to_u64(), std.bytes.load_u16_le(b, 20).to_u64()) }
+    let width = std.bytes.load_i32_le(b, 18).to_i64()
+    let height = std.bytes.load_i32_le(b, 22).to_i64()
+    if header < 40 || width <= 0 { return .None }
+    sized(width.to_u64(), (if height < 0 { -height } else { height }).to_u64())
+}
+
+/// The first chunk tells the format: `VP8 ` is lossy, `VP8L` lossless and `VP8X` extended. The file
+/// may go on after the RIFF data, but the RIFF data has to be whole and hold the first chunk.
+priv fn webp_size(b: [u8]) -> Option<ImageDimensions> {
+    if b.len() < 20 { return .None }
+    // `riff` counts from byte 8, and `chunk` from byte 20.
+    let riff = std.bytes.load_u32_le(b, 4).to_u64()
+    let chunk = std.bytes.load_u32_le(b, 16).to_u64()
+    if riff < 12 || riff > b.len() - 8 || chunk > riff - 12 { return .None }
+    if has_at(b, 12, "VP8 ") {
+        if chunk < 10 || b[23] != 0x9D || b[24] != 0x01 || b[25] != 0x2A { return .None }
+        return sized((std.bytes.load_u16_le(b, 26) & 0x3FFF).to_u64(), (std.bytes.load_u16_le(b, 28) & 0x3FFF).to_u64())
+    }
+    if has_at(b, 12, "VP8L") {
+        if chunk < 5 || b[20] != 0x2F { return .None }
+        let bits = std.bytes.load_u32_le(b, 21)
+        return sized((bits & 0x3FFF).to_u64() + 1, ((bits >> 14) & 0x3FFF).to_u64() + 1)
+    }
+    if has_at(b, 12, "VP8X") {
+        // Only bits 1 to 5 of the flags have a meaning, and the canvas has at most 2^32 - 1 pixels.
+        if chunk != 10 || (std.bytes.load_u32_le(b, 20) & 0xFFFF_FFC1) != 0 { return .None }
+        let width = std.bytes.load_u24_le(b, 24).to_u64() + 1
+        let height = std.bytes.load_u24_le(b, 27).to_u64() + 1
+        if width * height > 0xFFFF_FFFF { return .None }
+        return sized(width, height)
+    }
+    .None
+}
+
+/// The pixels of an image from its header. `ext` is the extension, with or without its dot. It only
+/// tells that the file is one of these images: apps have JPEG files named `.png`, so the bytes tell
+/// which. `.None` for other files and for broken headers.
+pub fn parse_image_dimensions(bytes: [u8], ext: str) -> Option<ImageDimensions> {
+    match std.text.ascii_lower_str(ext.replace(".", "")) {
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" => {},
+        _ => return .None,
+    }
+    if std.bytes.starts_with(bytes, b"\x89PNG\r\n\x1a\n") { return png_size(bytes) }
+    if std.bytes.starts_with(bytes, b"\xff\xd8") { return jpeg_size(bytes) }
+    if has_at(bytes, 0, "GIF87a") || has_at(bytes, 0, "GIF89a") { return gif_size(bytes) }
+    if has_at(bytes, 0, "BM") { return bmp_size(bytes) }
+    if has_at(bytes, 0, "RIFF") && has_at(bytes, 8, "WEBP") { return webp_size(bytes) }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Densities and platforms
+
+/// Where the extension of a file name starts, at its dot. A name without one, such as `.png`, ends
+/// there.
+priv fn ext_at(name: str) -> u64 {
+    let at = std.bytes.rfind_byte(name, '.') ?? 0
+    if at == 0 { name.len() } else { at }
+}
+
+pub fn is_asset_ext(path: str) -> bool {
+    let name = std.text.ascii_lower_str(std.path.file_name(path) ?? "")
+    let ext = name[ext_at(name)..].clone()
+    match ext {
+        ".png" | ".jpg" | ".jpeg" | ".webp" | ".gif" | ".bmp" | ".svg" => true,
+        ".ttf" | ".otf" | ".mp4" | ".mp3" | ".wav" | ".woff" | ".woff2" => true,
+        _ => false,
+    }
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// `stem` without a platform and then without a density: `icon@2x.ios` is `icon`.
+priv fn base_name(stem: str) -> str {
+    let end = stem.len()
+    for suffix in [".ios", ".android", ".native"] {
+        if stem.ends_with(suffix) {
+            end = stem.len() - suffix.len()
+            break
+        }
+    }
+    let bytes: [u8] = stem
+    if end > 0 && bytes[end - 1] == 'x' {
+        let at = end - 1
+        while at > 0 && (is_digit(bytes[at - 1]) || bytes[at - 1] == '.') { at -= 1 }
+        if at > 0 && at < end - 1 && bytes[at - 1] == '@' { end = at - 1 }
+    }
+    stem[..end].clone()
+}
+
+/// What `@2x` or `@1.5x` says at the start of `part`, and where it ends. Scale 1 when nothing is
+/// there, and `.None` when it is malformed.
+priv fn read_scale(part: str) -> Option<(f64, u64)> {
+    if !part.starts_with("@") { return .Some((1.0, 0)) }
+    let bytes: [u8] = part
+    let end: u64 = 1
+    let dots: u64 = 0
+    while end < bytes.len() && (is_digit(bytes[end]) || bytes[end] == '.') {
+        if bytes[end] == '.' {
+            dots += 1
+            if end == 1 || dots > 1 { return .None }
+        }
+        end += 1
+    }
+    if end == 1 || bytes[end - 1] == '.' || end == bytes.len() || bytes[end] != 'x' { return .None }
+    let scale = (try std.num.parse_f64(part[1..end])).ok()?
+    if scale > 0.0 && scale.is_finite() { .Some((scale, end + 1)) } else { .None }
+}
+
+/// A file for one density. A file for the platform beats a `.native` one, and that a plain one.
+priv struct Variant {
+    scale: f64
+    rank: u64
+    file: str
+}
+
+priv fn variants_of(dir: str, name: str, ext: str, platform: str) -> Vec<Variant> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<Variant> = []
+    for entry in std.sys.Fs.list(dir)? {
+        let leaf = entry.name
+        if entry.kind is .Dir || leaf.len() < name.len() + ext.len() { continue }
+        if !leaf.starts_with(name) || !leaf.ends_with(ext) { continue }
+        let part: view str = leaf[name.len()..leaf.len() - ext.len()]
+        let .Some(density) = read_scale(part) else { continue }
+        let (scale, end) = density
+        let suffix: view str = part[end..]
+        let rank: u64 = if suffix.is_empty() { 0 }
+            else if suffix == ".native" { 1 }
+            else if (suffix == ".ios" || suffix == ".android") && suffix[1..] == platform { 2 }
+            else { continue }
+        let file = std.path.join(dir, leaf)
+        if found.find_index({ v => v.scale == scale }) is .Some(at) {
+            if found[at].rank < rank { found[at] = Variant { scale, rank, file } }
+        } else {
+            found.push(Variant { scale, rank, file })
+        }
+    }
+    found.sort_by { a, b => a.scale.cmp(b.scale) }
+    found
+}
+
+/// Reads every density of the asset at `file_path`, which may itself name any of them. Both paths
+/// are absolute. Fails `NotFound` when no file fits the platform. An image outside of the project
+/// has `_up` for each `..` in its location.
+pub fn resolve_asset(file_path: str, project_root: str, platform: str) -> AssetInfo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let leaf = std.path.file_name(file_path) ?? ""
+    let dir = std.path.parent(file_path) ?? "."
+    let ext: view str = leaf[ext_at(leaf)..]
+    if ext.len() < 2 { fail std.sys.io(.Invalid, file_path) }
+    let name = base_name(leaf[..leaf.len() - ext.len()])
+    let variants = variants_of(dir, name, ext, platform)?
+    if variants.is_empty() { fail std.sys.io(.NotFound, file_path) }
+
+    let hash = std.crypto.Sha256.new()
+    let size: Option<ImageDimensions> = .None
+    let files: Vec<str> = []
+    let scales: Vec<f64> = []
+    for v in variants {
+        let bytes = std.sys.Fs.read(v.file)?
+        hash.update(bytes)
+        if files.is_empty() { size = parse_image_dimensions(bytes, ext) }
+        files.push(v.file.clone())
+        scales.push(v.scale)
+    }
+    let location: str = "/assets"
+    for part in std.path.relative(project_root, dir).split("/") {
+        if part.is_empty() || part == "." { continue }
+        location.push("/")
+        location.push(if part == ".." { "_up" } else { part })
+    }
+    let base = scales[0]
+    AssetInfo {
+        name,
+        asset_type: ext[1..].clone(),
+        width: if size is .Some(s) { .Some(s.width.to_f64() / base) } else { .None },
+        height: if size is .Some(s) { .Some(s.height.to_f64() / base) } else { .None },
+        files,
+        scales,
+        hash: std.enc.hex_str(hash.finish()),
+        http_server_location: location,
+        file_system_location: dir,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Output
+
+/// `2` or `1.5`, as JavaScript prints a number.
+priv fn number(x: f64) -> str {
+    let out: str = ""
+    std.text.push_f64_shortest_compact(mut out, x)
+    out
+}
+
+/// The CommonJS source of the module. It has no paths of this machine, as in a Rattlepack bundle.
+/// Its `require` is a dependency that the caller resolves like any other.
+pub fn asset_module_js(asset: AssetInfo) -> str {
+    let out: str = "module.exports = require(\"react-native/Libraries/Image/AssetRegistry\").registerAsset({\"__packager_asset\":true"
+    out.push(",\"httpServerLocation\":${quoted(asset.http_server_location)}")
+    if asset.width is .Some(width) { out.push(",\"width\":${number(width)}") }
+    if asset.height is .Some(height) { out.push(",\"height\":${number(height)}") }
+    out.push(",\"scales\":[")
+    for i in 0..asset.scales.len() {
+        if i > 0 { out.push(",") }
+        out.push(number(asset.scales[i]))
+    }
+    out.push("],\"hash\":${quoted(asset.hash)},\"name\":${quoted(asset.name)},\"type\":${quoted(asset.asset_type)}});")
+    out
+}
+
+priv fn is_iphone_scale(s: f64) -> bool { s == 1.0 || s == 2.0 || s == 3.0 }
+
+/// Whether the platform looks for this scale. iPhones only have 1, 2 and 3. An image with none of
+/// them keeps one file: the first above 3, or else the last.
+priv fn wants_scale(platform: str, scales: Vec<f64>, at: u64) -> bool {
+    if platform != "ios" { return true }
+    for s in scales {
+        if is_iphone_scale(s) { return is_iphone_scale(scales[at]) }
+    }
+    for i in 0..scales.len() {
+        if scales[i] > 3.0 { return i == at }
+    }
+    at + 1 == scales.len()
+}
+
+priv fn density_folder(scale: f64) -> str {
+    if scale == 0.75 { return "drawable-ldpi" }
+    if scale == 1.0 { return "drawable-mdpi" }
+    if scale == 1.5 { return "drawable-hdpi" }
+    if scale == 2.0 { return "drawable-xhdpi" }
+    if scale == 3.0 { return "drawable-xxhdpi" }
+    if scale == 4.0 { return "drawable-xxxhdpi" }
+    "drawable-${(scale * 160.0).round().to_u64()}dpi"
+}
+
+priv fn is_drawable(kind: str) -> bool {
+    match kind {
+        "gif" | "heic" | "heif" | "jpeg" | "jpg" | "ktx" | "png" | "webp" | "xml" => true,
+        _ => false,
+    }
+}
+
+/// The name of an Android resource. The app computes the same one from `httpServerLocation`.
+priv fn resource_id(base: str, name: str) -> str {
+    let path = std.text.ascii_lower_str("$base/$name")
+    let out: str = ""
+    let bytes: [u8] = path
+    for c in bytes {
+        if c == '/' {
+            out.push("_")
+        } else if c == '_' || is_digit(c) || (c >= 'a' && c <= 'z') {
+            out.push_scalar(c.to_u32())
+        }
+    }
+    if out.starts_with("assets_") { out[7..].clone() } else { out }
+}
+
+/// How an error names an asset: `/assets/src/icon.png`.
+priv fn asset_label(asset: AssetInfo) -> str {
+    "${asset.http_server_location}/${asset.name}.${asset.asset_type}"
+}
+
+/// Copies the files to where the app looks for them: below `dest_dir` as in the URL on iOS, and as
+/// resources on Android, where `raw/keep.xml` keeps them from being removed as unused. Fails with
+/// `BundleError` when two assets want the same file, or the same Android resource: `R.drawable.ab` is
+/// both `ab.png` and `ab.jpg`.
+pub fn copy_assets(assets: Vec<AssetInfo>, platform: str, dest_dir: str) needs { std.sys.Fs } fails { std.sys.IoError, BundleError } {
+    let owners: Map<str, u64> = Map.new()
+    let keep: Set<str> = Set.new()
+    for i in 0..assets.len() {
+        let asset = assets[i]
+        if asset.files.len() != asset.scales.len() { fail std.sys.io(.Invalid, asset.name) }
+        let base = if asset.http_server_location.starts_with("/") { asset.http_server_location[1..].clone() } else { asset.http_server_location.clone() }
+        for at in 0..asset.files.len() {
+            if !wants_scale(platform, asset.scales, at) { continue }
+            let scale = asset.scales[at]
+            let route: str = ""
+            // What only one asset can have.
+            let slot: str = ""
+            if platform == "ios" {
+                let density = if scale == 1.0 { "" } else { "@${number(scale)}x" }
+                route = "$base/${asset.name}$density.${asset.asset_type}"
+                slot = route.clone()
+            } else {
+                let image = is_drawable(asset.asset_type)
+                let id = resource_id(base, asset.name)
+                let folder = if image { density_folder(scale) } else { "raw" }
+                slot = "$folder/$id"
+                route = "$slot.${asset.asset_type}"
+                let _ = keep.insert(if image { "@drawable/$id" } else { "@raw/$id" })
+            }
+            // Raw resources have no densities, so the largest scale of an asset stays.
+            let owner = owners.get_cloned(slot) ?? i
+            if owner != i {
+                fail BundleError { message: "${asset_label(assets[owner])} and ${asset_label(asset)} are both $slot on $platform" }
+            }
+            owners.insert(slot, i)
+            let target = std.path.join(dest_dir, route)
+            std.sys.Fs.make_dir_all(std.path.parent_view(target) ?? dest_dir)?
+            let _ = std.sys.Fs.copy_file(asset.files[at], target)?
+        }
+    }
+    if keep.len() == 0 { return }
+    let raw = std.path.join(dest_dir, "raw")
+    std.sys.Fs.make_dir_all(raw)?
+    let names = std.text.join(keep.items(), ",")
+    std.sys.write_text(std.path.join(raw, "keep.xml"),
+        "<resources xmlns:tools=\"http://schemas.android.com/tools\" tools:keep=\"$names\" />\n")?
+}

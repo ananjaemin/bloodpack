@@ -1,0 +1,217 @@
+/// Puts transformed modules together into a bundle, or into an update for a running app.
+namespace bp_bundle
+
+/// Why the modules or assets of an app cannot go into a bundle.
+pub struct BundleError { pub message: str }
+
+/// `Number.MAX_SAFE_INTEGER`. Above it, JavaScript reads two IDs as the same number.
+priv const MAX_MODULE_ID: u64 = 9007199254740991
+
+/// A module whose `code` is the body of a CommonJS factory. `dep_ids` is what `_dependencyMap` holds.
+pub struct BundleModule {
+    pub id: u64
+    pub rel_path: str
+    pub code: str
+    pub dep_ids: Vec<u64>
+}
+
+/// The lines of a bundle that one `__d(..)` takes. `start_line` counts from zero, and the code of the
+/// module begins on the next line, as `wrap_module` puts it. `line_count` has the first and last
+/// lines of the wrapper too.
+pub struct ModuleSpan {
+    pub id: u64
+    pub rel_path: str
+    pub start_line: u64
+    pub line_count: u64
+}
+
+/// `polyfills` are the sources of scripts that run before any module, each in a scope of its own.
+pub struct BundleOptions {
+    pub dev: bool = true
+    pub source_map_url: Option<str> = .None
+    pub polyfills: Vec<str> = []
+}
+
+/// `prelude_lines` is how many lines stand before the first module. `inverse_json` maps the ID of
+/// each module to those of its importers, for `__accept`.
+pub struct AssembledBundle {
+    pub code: str
+    pub prelude_lines: u64
+    pub spans: Vec<ModuleSpan>
+    pub inverse_json: str
+}
+
+@derive(std.Json)
+priv struct GraphReport { order: Vec<u64> }
+
+/// `text` as a JSON string, with its quotes.
+priv fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    std.json.push_str(mut out, text)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn push_id_list(mut out: str, ids: [u64]) {
+    out.push("[")
+    for i in 0..ids.len() {
+        if i > 0 { out.push(",") }
+        out.push_u64(ids[i])
+    }
+    out.push("]")
+}
+
+/// How many line terminators of JavaScript `text` has. Engines and Metro count a lone `\r`, U+2028
+/// and U+2029 too, so a source map has to.
+priv fn count_line_ends(text: str) -> u64 {
+    let bytes: [u8] = text
+    let count: u64 = 0
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c == '\n' {
+            count += 1
+        } else if c == '\r' {
+            if i + 1 == bytes.len() || bytes[i + 1] != '\n' { count += 1 }
+        } else if c == 0xE2 && i + 2 < bytes.len() && bytes[i + 1] == 0x80 {
+            if bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9 { count += 1 }
+        }
+    }
+    count
+}
+
+priv fn check_id(id: u64, what: str) fails { BundleError } {
+    if id > MAX_MODULE_ID {
+        fail BundleError { message: "$what $id is above $MAX_MODULE_ID, the largest integer that JavaScript keeps exact" }
+    }
+}
+
+/// `m` as a `__d(..)` statement without a final newline. The code starts on the second line and keeps
+/// its columns. As in Metro, only a development bundle has the path. Fails when JavaScript
+/// cannot hold the ID of the module or of a dependency.
+pub fn wrap_module(m: BundleModule, dev: bool) -> str fails { BundleError } {
+    check_id(m.id, "${m.rel_path}: module ID")?
+    for dep in m.dep_ids { check_id(dep, "${m.rel_path}: dependency ID")? }
+    let out: str = "__d(function(global, _$$$$_REQUIRE, _$$$$_IMPORT_DEFAULT, _$$$$_IMPORT_ALL, module, exports, _dependencyMap) {\n"
+    out.push(m.code)
+    out.push("\n}, ")
+    out.push_u64(m.id)
+    out.push(", ")
+    push_id_list(mut out, m.dep_ids)
+    if dev {
+        out.push(", ")
+        out.push(quoted(m.rel_path))
+    }
+    out.push(");")
+    out
+}
+
+/// The place in `modules` of each ID. The first module with an ID wins.
+priv fn places(modules: Vec<BundleModule>) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.with_capacity(modules.len())
+    for i in 0..modules.len() {
+        if !out.contains(modules[i].id) { out.insert(modules[i].id, i) }
+    }
+    out
+}
+
+/// The number of the module at `place` in the graph, and the other way around. The graph wants the
+/// entry to be module 0, so that one and the entry trade numbers.
+priv fn node_of(place: u64, entry: u64) -> u64 {
+    if place == entry { 0 } else if place == 0 { entry } else { place }
+}
+
+/// The places of the modules in the order of the bundle: what the entry reaches, depth first in
+/// import order, and then the others as they came.
+priv fn bundle_order(modules: Vec<BundleModule>, at: Map<u64, u64>, entry_id: u64) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let unseen = Vec.filled(modules.len(), true)
+    if at.get_cloned(entry_id) is .Some(entry) {
+        let edges: str = ""
+        for i in 0..modules.len() {
+            let own = node_of(i, entry)
+            edges.push("$own\t\n")
+            for dep in modules[i].dep_ids {
+                if at.get_cloned(dep) is .Some(place) { edges.push("$own\t${node_of(place, entry)}\n") }
+            }
+        }
+        let report = bp_graph.analyze_text(edges, []) ?? "{\"order\":[]}"
+        let graph = try { std.json.decode<GraphReport>(report)? } catch { std.json.Bad { .. } => GraphReport { order: [] } }
+        for node in graph.order {
+            let place = node_of(node, entry)
+            unseen[place] = false
+            order.push(place)
+        }
+    }
+    for i in 0..modules.len() {
+        if unseen[i] { order.push(i) }
+    }
+    order
+}
+
+/// `{"0":[],"1":[0]}`: the importers of each module, in the order of the bundle.
+priv fn inverse_of(modules: Vec<BundleModule>, at: Map<u64, u64>, order: [u64]) -> str {
+    let importers: Vec<Vec<u64>> = []
+    for _ in modules { importers.push([]) }
+    for place in order {
+        let id = modules[place].id
+        for dep in modules[place].dep_ids {
+            let .Some(target) = at.get_cloned(dep) else { continue }
+            // One importer adds all its IDs in a row, so a repeated import finds its own ID last.
+            let count = importers[target].len()
+            if count > 0 && importers[target][count - 1] == id { continue }
+            importers[target].push(id)
+        }
+    }
+    let out: str = "{"
+    for place in order {
+        if out.len() > 1 { out.push(",") }
+        out.push("\"${modules[place].id}\":")
+        push_id_list(mut out, importers[place])
+    }
+    out.push("}")
+    out
+}
+
+/// The bundle that runs `entry_id`: the prelude, the polyfills, the modules and `__r(..)`.
+///
+/// It only fails for an ID that JavaScript cannot hold. For a broken graph the bundle itself throws:
+/// `Duplicate module N` when an ID repeats, and `Unknown module N` when the entry is missing or a
+/// missing dependency is required.
+pub fn assemble_bundle(modules: Vec<BundleModule>, entry_id: u64, opts: BundleOptions) -> AssembledBundle fails { BundleError } {
+    check_id(entry_id, "entry ID")?
+    let code = metro_prelude(opts.dev)
+    for source in opts.polyfills {
+        code.push("(function(global) {\n")
+        code.push(source)
+        code.push("\n})(globalThis);\n")
+    }
+    let prelude_lines = count_line_ends(code)
+    let at = places(modules)
+    let order = bundle_order(modules, at, entry_id)
+    let spans: Vec<ModuleSpan> = Vec.with_capacity(modules.len())
+    let line = prelude_lines
+    for place in order {
+        let wrapped = wrap_module(modules[place], opts.dev)?
+        let line_count = count_line_ends(wrapped) + 1
+        spans.push(ModuleSpan { id: modules[place].id, rel_path: modules[place].rel_path.clone(), start_line: line, line_count })
+        line += line_count
+        code.push(wrapped)
+        code.push("\n")
+    }
+    code.push("__r($entry_id);\n")
+    if opts.source_map_url is .Some(url) { code.push("//# sourceMappingURL=$url\n") }
+    AssembledBundle { code, prelude_lines, spans, inverse_json: inverse_of(modules, at, order) }
+}
+
+/// The `[[id, code], ..]` that a `/rattle-hot` client takes as `added` or `modules`. It calls each
+/// code with its own `__d`. Fails as `wrap_module` does.
+pub fn format_rattle_hot_modules(modules: Vec<BundleModule>, dev: bool) -> str fails { BundleError } {
+    let out: str = "["
+    for m in modules {
+        if out.len() > 1 { out.push(",") }
+        out.push("[${m.id},")
+        out.push(quoted(wrap_module(m, dev)?))
+        out.push("]")
+    }
+    out.push("]")
+    out
+}

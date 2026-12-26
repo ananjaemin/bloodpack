@@ -1,0 +1,117 @@
+/// Hermes maps offsets in the bytecode to the bundle, and the bundle's map leads to the sources.
+/// The composed map goes from the bytecode to the sources, as Rattlepack's `bundle/compose.cjs` and
+/// React Native's `compose-source-maps.js` make it.
+namespace bp_sourcemap
+
+/// Values in the order they were first added.
+priv struct Table { values: Vec<str>, ids: Map<str, u64> }
+
+priv fn Table.add(mut t: Table, value: str) -> u64 {
+    if t.ids.lookup(value) is .Some(id) { return id }
+    let id = t.values.len()
+    t.values.push(value.clone())
+    t.ids.insert(value.clone(), id)
+    id
+}
+
+/// The bytecode's map with its positions, `sources`, `names` and `sourcesContent` taken from the
+/// bundle's map, which is flat or indexed. Its other fields stay. `.None` when either is no such map.
+pub fn compose_maps(bundle_map_json: str, bytecode_map_json: str) -> Option<str> {
+    let sections = read_sections(bundle_map_json)?
+    let compiled = parse_json(bytecode_map_json)?
+    let rows = decode_mappings(string_field(compiled, "mappings")?)?
+    let sources = Table { values: [], ids: Map.new() }
+    let names = Table { values: [], ids: Map.new() }
+    let contents: Vec<Option<str>> = []
+    let decoded: Map<u64, Vec<Vec<Segment>>> = Map.new()
+    let lines: Vec<Vec<Segment>> = []
+    for i in 0..rows.len() {
+        let line: Vec<Segment> = []
+        for j in 0..rows[i].len() {
+            let from = rows[i][j]
+            // Hermes can write several segments for one offset, of which the last counts.
+            if j + 1 < rows[i].len() && rows[i][j + 1].gen_col == from.gen_col { continue }
+            let out = Segment { gen_col: from.gen_col, has_source: false }
+            if from.has_source {
+                let found = find_segment(sections, mut decoded, from.orig_line.to_u64(), from.orig_col.to_u64(), false)?
+                if found is .Some(hit) {
+                    let origin = hit.segment
+                    let map: view SourceMap = sections[hit.section].map
+                    let source = origin.source.to_u64()
+                    if source < map.sources.len() {
+                        let id = sources.add(map.sources[source])
+                        if id == contents.len() { contents.push(.None) }
+                        if contents[id] is .None && source < map.sources_content.len() {
+                            contents[id] = map.sources_content[source].clone()
+                        }
+                        out.has_source = true
+                        out.source = id.to_i64()
+                        out.orig_line = origin.orig_line
+                        out.orig_col = origin.orig_col
+                        if origin.has_name && origin.name.to_u64() < map.names.len() {
+                            out.has_name = true
+                            out.name = names.add(map.names[origin.name.to_u64()]).to_i64()
+                        }
+                    }
+                }
+            }
+            line.push(out)
+        }
+        lines.push(line)
+    }
+    let replaced = std.bytes.Bytes.new()
+    write_strings(mut replaced, sources.values)
+    let sources_json = std.bytes.Bytes.into_str_lossy(move replaced)
+    let replaced_names = std.bytes.Bytes.new()
+    write_strings(mut replaced_names, names.values)
+    let replaced_contents = std.bytes.Bytes.new()
+    write_contents(mut replaced_contents, contents)
+    let replaced_mappings = std.bytes.Bytes.new()
+    std.json.push_str(mut replaced_mappings, encode_mappings(lines))
+    .Some(merge_object(compiled, [
+        Entry { key: "sources", json: sources_json },
+        Entry { key: "names", json: std.bytes.Bytes.into_str_lossy(move replaced_names) },
+        Entry { key: "sourcesContent", json: std.bytes.Bytes.into_str_lossy(move replaced_contents) },
+        Entry { key: "mappings", json: std.bytes.Bytes.into_str_lossy(move replaced_mappings) },
+    ]))
+}
+
+/// A field and its value as JSON.
+priv struct Entry { key: str, json: str }
+
+priv fn write_member(mut out: std.bytes.Bytes, key: str, json: str) {
+    if out.len() > 1 { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    out.push_str(json)
+}
+
+/// `object` as JSON with `changes` applied, the way `{...object, ...changes}` orders it: a field
+/// keeps the place where it first stood, and new ones follow. A value that isn't an object has none.
+priv fn merge_object(object: std.json.Value, changes: Vec<Entry>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let written: Set<str> = Set.new()
+    if object is .Object { keys, values } {
+        let last: Map<str, u64> = Map.new()
+        for i in 0..keys.len() { last.insert(keys[i].clone(), i) }
+        for i in 0..keys.len() {
+            if !written.insert(keys[i].clone()) { continue }
+            let changed = false
+            for j in 0..changes.len() {
+                if changes[j].key == keys[i] {
+                    write_member(mut out, keys[i], changes[j].json)
+                    changed = true
+                }
+            }
+            if changed { continue }
+            let at = last.lookup(keys[i]) ?? i
+            write_member(mut out, keys[i], std.json.encode(values[at]))
+        }
+    }
+    for j in 0..changes.len() {
+        if !written.contains(changes[j].key) { write_member(mut out, changes[j].key, changes[j].json) }
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}

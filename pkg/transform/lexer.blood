@@ -1,0 +1,282 @@
+namespace bp_transform
+
+priv struct Token { raw: str, start: u64, end: u64, line: u64, column: u64, pair: u64, parent: u64, interpolation: bool = false }
+priv struct Lexer { tokens: Vec<Token>, pos: u64, line: u64, col: u64, jsx: bool, parent: u64, depth: u64, work:u64 }
+
+priv fn byte(s: str, i: u64) -> u8 {
+    if i < s.len() { s.byte(i) } else { 0 }
+}
+priv fn word(c: u8) -> bool {
+    c >= 128 || c == 36 || c == 95 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122
+}
+
+priv fn separator(s:str,i:u64) -> bool {
+    byte(s,i) == 226 && byte(s,i+1) == 128 && (byte(s,i+2) == 168 || byte(s,i+2) == 169)
+}
+priv fn newline(s:str,i:u64) -> bool {
+    byte(s,i) == 10 || byte(s,i) == 13 || separator(s,i)
+}
+// Slice by byte offset and report UTF-16 columns.
+priv fn advance(mut l: Lexer, s: str, stop: u64) {
+    while l.pos < stop && l.pos < s.len() {
+        let c = s.byte(l.pos)
+        if c < 128 || c >= 192 {
+            let n: u64 = if c >= 240 { 2 } else { 1 }
+            l.col += n
+            if newline(s,l.pos) {
+                if c == 13 || l.pos == 0 || s.byte(l.pos-1) != 13 { l.line += 1 }
+                l.col = 0
+            }
+        }
+        l.pos += 1
+    }
+}
+priv fn emit(mut l: Lexer, s: str, stop: u64, move raw: str) {
+    let start = l.pos
+    let col = l.col
+    let line = l.line
+    advance(mut l,s,stop)
+    l.tokens.push(Token {raw: move raw, start, end: l.pos, line, column: col, pair: 0, parent:l.parent})
+}
+priv fn quoted(s: str, start: u64, quote: u8) -> u64 {
+    let i = start
+    let bracket = false
+    while i < s.len() {
+        let c = s.byte(i)
+        i += 1
+        if c == 92 {
+            if byte(s,i) == 13 && byte(s,i+1) == 10 { i += 2 }
+            else if i < s.len() { i += 1 }
+        }
+        else if c == 10 || c == 13 { return if quote == 47 { start } else { i-1 } }
+        else if c == quote && !bracket { return i }
+        else if quote == 47 {
+            if c == 91 { bracket = true }
+            if c == 93 { bracket = false }
+        }
+    }
+    if quote == 47 { start } else { i }
+}
+priv fn expression_start(p: str) -> bool {
+    p == "" || p == "return" || p == "throw" || p == "case" || p == "yield" || p == "await" ||
+    p == "else" || p == "do" || p == "typeof" || p == "void" || p == "default" || p == "in" || p == "of" ||
+    (!word(byte(p,0)) && p != ")" && p != "]" && p != "}" && p != "++" && p != "--" &&
+    !p.starts_with("'") && !p.starts_with("\"") && !p.starts_with("`") && !p.starts_with("/") )
+}
+priv fn template(mut l: Lexer,s: str) {
+    let start = l.pos
+    let i = start+1
+    let closed = false
+    let dynamic = false
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 96 {
+            closed = true
+            i += 1
+            break
+        }
+        if c == 36 && byte(s,i+1) == 123 {
+            if !dynamic { emit(mut l,s,start+1,"template") }
+            dynamic = true
+            advance(mut l,s,i+1)
+            let opening = l.tokens.len()
+            group(mut l,s)
+            l.tokens[opening].interpolation = true
+            i = l.pos
+        } else {
+            if c == 92 { i += 1 }
+            i += 1
+        }
+    }
+    if !closed { emit(mut l,s,s.len(),""); return }
+    if dynamic { emit(mut l,s,i,"template") }
+    else { emit(mut l,s,i,s[start..std.num.min(i,s.len())].clone()) }
+}
+priv fn attribute_end(s: str,start: u64) -> u64 {
+    let i = start+1
+    while i < s.len() && s.byte(i) != s.byte(start) { i += 1 }
+    i+1
+}
+priv fn comment_end(s: str,start: u64) -> u64 {
+    let i = start+2
+    if byte(s,start+1) == 47 {
+        while i < s.len() && !newline(s,i) { i += 1 }
+        return i
+    }
+    while i < s.len() && !(s.byte(i) == 42 && byte(s,i+1) == 47) { i += 1 }
+    i+2
+}
+priv fn element(mut l: Lexer,s: str) -> bool {
+    let names = Vec.new<str>()
+    let tag = false
+    let closing = false
+    let angles: u64 = 0
+    let i = l.pos
+    emit(mut l,s,i,"<jsx")
+    while i < s.len() {
+        let c = s.byte(i)
+        let d = byte(s,i+1)
+        // Bound speculative rescans of malformed nested JSX and generic arrows.
+        if l.work == 0 { return false }
+        l.work -= 1
+        if tag && c == 47 && (d == 47 || d == 42) {
+            i = comment_end(s,i)
+            continue
+        }
+        if tag && closing && c > 32 && c != 62 { return false }
+        if tag && (c == 34 || c == 39) {
+            i = attribute_end(s,i)
+            continue
+        }
+        if c == 123 && angles == 0 {
+            advance(mut l,s,i)
+            group(mut l,s)
+            i = l.pos
+            continue
+        }
+        if !tag && c == 60 {
+            tag = true
+            closing = d == 47
+            i += 1
+            if closing { i += 1 }
+            let start = i
+            while word(byte(s,i)) || byte(s,i) == 45 || byte(s,i) == 46 || byte(s,i) == 58 { i += 1 }
+            if i == start && byte(s,i) != 62 { return false }
+            if closing {
+                if names.is_empty() || names[names.len()-1] != s[start..i] { return false }
+            } else { names.push(s[start..i].clone()) }
+            continue
+        } else if tag && c == 60 {
+            let back = i
+            while back > 0 && s.byte(back-1) <= 32 { back -= 1 }
+            if back > 0 && s.byte(back-1) == 61 && angles == 0 {
+                if l.depth >= 96 { return false }
+                advance(mut l,s,i)
+                l.depth += 1
+                let ok = element(mut l,s)
+                l.depth -= 1
+                if !ok { return false }
+                i = l.pos
+                continue
+            }
+            angles += 1
+        }
+        else if tag && c == 62 {
+            if angles > 0 {
+                if s.byte(i-1) != 61 { angles -= 1 }
+            } else {
+                tag = false
+                if closing || s.byte(i-1) == 47 { let _ = names.pop() ?? "" }
+                if names.is_empty() {
+                    emit(mut l,s,i+1,"jsx>")
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+// JSX is ambiguous with generic arrows and Flow function types.
+priv fn try_element(mut l: Lexer,s: str) -> bool {
+    let pos = l.pos
+    let line = l.line
+    let col = l.col
+    let count = l.tokens.len()
+    if element(mut l,s) { return true }
+    while l.tokens.len() > count {
+        let _ = l.tokens.pop() ?? Token {raw:"", start:0, end:0, line:0, column:0, pair:0, parent:0}
+    }
+    l.pos = pos
+    l.line = line
+    l.col = col
+    false
+}
+priv fn group(mut l: Lexer,s: str) {
+    let a = l.tokens.len()
+    let i = l.pos
+    emit(mut l,s,i+1,s[i..i+1].clone())
+    // Bound the stack even for malformed input. Unwind with synthetic closers.
+    let parent = l.parent
+    l.parent = a
+    l.depth += 1
+    if l.depth >= 128 { emit(mut l,s,s.len(),"") }
+    else { scan(mut l,s,true) }
+    l.depth -= 1
+    l.parent = parent
+    let b = l.tokens.len()-1
+    let close = l.tokens[b].raw
+    if s.byte(i) == '(' && close != ")" || s.byte(i) == '[' && close != "]" || s.byte(i) == '{' && close != "}" {
+        l.tokens[b].raw = ""
+    }
+    l.tokens[a].pair = b
+    l.tokens[b].pair = a
+}
+priv fn scan(mut l: Lexer,s: str,nested: bool) {
+    while l.pos < s.len() {
+        let i = l.pos
+        let c = s.byte(i)
+        let d = byte(s,i+1)
+        let j = i+1
+        if separator(s,i) { advance(mut l,s,i+3); continue }
+        if c <= 32 {
+            advance(mut l,s,j)
+            continue
+        }
+        if c == 47 && (d == 47 || d == 42) {
+            let end = comment_end(s,i)
+            if end > s.len() { emit(mut l,s,s.len(),""); return }
+            advance(mut l,s,end)
+            continue
+        }
+        if c == 35 && d == 33 {
+            while j < s.len() && !newline(s,j) { j += 1 }
+            advance(mut l,s,j)
+            continue
+        }
+        if c == 40 || c == 91 || c == 123 {
+            group(mut l,s)
+            continue
+        }
+        if c == 96 {
+            template(mut l,s)
+            continue
+        }
+        let k = l.tokens.len()-1
+        let open = l.tokens[k].pair
+        let expr = expression_start(l.tokens[k].raw) ||
+            (l.tokens[k].raw == ")" && open > 0 && control(l.tokens[open-1].raw))
+        if c == 60 && l.jsx && expr && (word(d) || d == 62) {
+            if l.work == 0 { emit(mut l,s,s.len(),""); return }
+            let h = j
+            while word(byte(s,h)) { h += 1 }
+            if byte(s,h) != 44 && try_element(mut l,s) {
+                continue
+            }
+        }
+        if word(c) { while word(byte(s,j)) && !separator(s,j) { j += 1 } }
+        else if c == 34 || c == 39 {
+            j = quoted(s,j,c)
+            if j == i+1 || byte(s,j-1) != c { emit(mut l,s,s.len(),""); return }
+        }
+        else if c == 46 && d == 46 && byte(s,j+1) == 46 { j += 2 }
+        else if c == 47 && (expr || l.tokens[k].raw == "}") {
+            j = quoted(s,j,47)
+            while j > i+1 && word(byte(s,j)) { j += 1 }
+        } else if c == 61 && d == 62 || c == d && (c == 43 || c == 45) { j += 1 }
+        emit(mut l,s,j,s[i..j].clone())
+        if nested && (c == 41 || c == 93 || c == 125) { return }
+    }
+    if nested { emit(mut l,s,s.len(),"") }
+}
+priv fn lex(s: str,jsx: bool) -> Vec<Token> {
+    let l = Lexer {tokens: [],pos:0,line:1,col:0,jsx,parent:0,depth:0,work:s.len()*8}
+    emit(mut l,s,0,"")
+    if byte(s,0) == 239 && byte(s,1) == 187 && byte(s,2) == 191 { advance(mut l,s,3) }
+    scan(mut l,s,false)
+    for _ in 0..8 { emit(mut l,s,s.len(),"") }
+    l.tokens
+}
+priv fn control(p: str) -> bool {
+    p == "if" || p == "while" || p == "switch" || p == "with" || p == "for"
+}

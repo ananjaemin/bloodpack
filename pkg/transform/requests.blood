@@ -1,0 +1,80 @@
+namespace bp_transform
+
+// Keep escape decoding and static concatenation in sync with bp_extract/literals.blood.
+priv fn hex(c: u8) -> u64 {
+    if c >= 48 && c <= 57 { c.to_u64()-48 }
+    else if c >= 65 && c <= 70 { c.to_u64()-55 }
+    else if c >= 97 && c <= 102 { c.to_u64()-87 }
+    else { 16 }
+}
+priv fn cooked(s: str) -> Option<str> {
+    let q = byte(s,0)
+    if s.len() < 2 || (q != 34 && q != 39 && q != 96) || s.byte(s.len()-1) != q { return .None }
+    let out = ""
+    let i: u64 = 1
+    let end = s.len()-1
+    let high: u64 = 0
+    while i < end {
+        if s.byte(i) != 92 {
+            let a = i
+            while i < end && s.byte(i) != 92 { i += 1 }
+            out.push(s[a..i])
+            continue
+        }
+        i += 1
+        if i >= end { return .None }
+        let c = s.byte(i)
+        i += 1
+        if c == 10 || c == 13 {
+            if c == 13 && byte(s,i) == 10 { i += 1 }
+            continue
+        }
+        let n: u64 = match c {
+            110 => 10, 114 => 13, 116 => 9, 98 => 8, 102 => 12, 118 => 11, 48 => 0,
+            _ => c.to_u64(),
+        }
+        if c == 120 || c == 117 {
+            let brace = c == 117 && byte(s,i) == 123
+            if brace { i += 1 }
+            let stop = i + if c == 120 { 2 } else { 4 }
+            n = 0
+            while i < end && (if brace { s.byte(i) != 125 } else { i < stop }) {
+                let h = hex(s.byte(i))
+                if h == 16 || n > 1114111 { return .None }
+                n = n*16+h
+                i += 1
+            }
+            if brace { i += 1 }
+            else if i != stop { return .None }
+        } else if c >= 128 {
+            i -= 1
+            continue
+        }
+        if n >= 55296 && n <= 56319 { high = n }
+        else {
+            if high != 0 && n >= 56320 && n <= 57343 { n = 65536+(high-55296)*1024+n-56320 }
+            high = 0
+            if n > 1114111 || n >= 55296 && n <= 57343 { return .None }
+            out.push(std.text.from_scalar(n.to_u32()))
+        }
+    }
+    if q == 96 { return .Some(out.replace("\r\n","\n").replace("\r","\n")) }
+    .Some(move out)
+}
+priv fn fold_request(t: Vec<Token>,start: u64,end: u64) -> Option<str> {
+    let i = start
+    if i >= end { return .None }
+    let out = ""
+    while i < end {
+        let v = if t[i].raw == "(" && t[i].pair > i {
+            fold_request(t,i+1,t[i].pair)
+        } else { cooked(t[i].raw) }
+        let .Some(s) = v else { return .None }
+        out.push(s)
+        i = next_token(t,i)
+        if i == end { break }
+        if i+1 >= end || t[i].raw != "+" { return .None }
+        i += 1
+    }
+    .Some(move out)
+}

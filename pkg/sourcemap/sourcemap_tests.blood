@@ -1,0 +1,366 @@
+namespace bp_sourcemap
+
+priv fn seg(gen_col: i64, source: i64, orig_line: i64, orig_col: i64) -> Segment {
+    Segment { gen_col, has_source: true, source, orig_line, orig_col }
+}
+
+priv fn bare(gen_col: i64) -> Segment { Segment { gen_col, has_source: false } }
+
+priv fn same(a: Segment, b: Segment) -> bool {
+    a.gen_col == b.gen_col && a.has_source == b.has_source && a.source == b.source && a.orig_line == b.orig_line &&
+    a.orig_col == b.orig_col && a.has_name == b.has_name && a.name == b.name
+}
+
+priv fn flat(sources: Vec<str>, names: Vec<str>, contents: Vec<Option<str>>, lines: Vec<Vec<Segment>>) -> SourceMap {
+    SourceMap { sources: sources.clone(), names: names.clone(), sources_content: contents.clone(), mappings: encode_mappings(lines) }
+}
+
+priv fn expect_origin(found: Option<OriginPos>, source: str, line: u64, column: u64) {
+    assert found is .Some(_)
+    let .Some(pos) = found else { return }
+    assert pos.source == source
+    assert pos.line == line && pos.column == column
+}
+
+test "VLQ known values" {
+    assert encode_mappings([[bare(0)]]) == "A"
+    assert encode_mappings([[bare(1)]]) == "C"
+    assert encode_mappings([[bare(16)]]) == "gB"
+    assert encode_mappings([[seg(0, 0, 0, 0), seg(2, 0, 1, 0)], [], [seg(4, 0, 0, 0)]]) == "AAAA,EACA;;IADA"
+    // A negative difference.
+    assert encode_mappings([[seg(0, 0, 1, 0)], [seg(0, 0, 0, 0)]]) == "AACA;AADA"
+}
+
+test "VLQ round trip of 1, 4 and 5 fields, negative differences and large values" {
+    let named = Segment { gen_col: 2147483647, has_source: true, source: 2, orig_line: 2147483647, orig_col: 7, has_name: true, name: 2147483647 }
+    let lines: Vec<Vec<Segment>> = [
+        [bare(0), seg(1, 5, 2147483647, 100), named],
+        [],
+        [seg(0, 0, 0, 0), Segment { gen_col: 9, has_source: true, has_name: true, name: 0 }],
+    ]
+    let text = encode_mappings(lines)
+    let .Some(back) = decode_mappings(text) else {
+        assert false
+        return
+    }
+    assert back.len() == 3
+    for i in 0..lines.len() {
+        assert back[i].len() == lines[i].len()
+        for j in 0..lines[i].len() { assert same(back[i][j], lines[i][j]) }
+    }
+    assert encode_mappings(back) == text
+}
+
+test "VLQ empty text, empty lines and unsorted segments" {
+    let .Some(empty) = decode_mappings("") else {
+        assert false
+        return
+    }
+    assert empty.len() == 1 && empty[0].is_empty()
+    let .Some(blank) = decode_mappings(";;") else {
+        assert false
+        return
+    }
+    assert blank.len() == 3
+    // Columns 4, then 2: sorted on reading.
+    let .Some(unsorted) = decode_mappings("I,F") else {
+        assert false
+        return
+    }
+    assert unsorted[0][0].gen_col == 2 && unsorted[0][1].gen_col == 4
+}
+
+test "VLQ rejects invalid, cut off and oversized input" {
+    // Bad character, bytes above ASCII, space.
+    assert decode_mappings("A!") is .None
+    assert decode_mappings("é") is .None
+    assert decode_mappings("A A") is .None
+    // A continuation bit with nothing after it.
+    assert decode_mappings("g") is .None
+    assert decode_mappings("AAAg") is .None
+    assert decode_mappings("g;A") is .None
+    // 2, 3 and 6 fields.
+    assert decode_mappings("AA") is .None
+    assert decode_mappings("AAA") is .None
+    assert decode_mappings("AAAAAA") is .None
+    // Empty segments.
+    assert decode_mappings(",A") is .None
+    assert decode_mappings("A,") is .None
+    assert decode_mappings("A,,A") is .None
+    // Below zero.
+    assert decode_mappings("D") is .None
+    assert decode_mappings("ADAA") is .None
+    // 33 bits, and continuations without end.
+    assert decode_mappings("ggggggE") is .None
+    assert decode_mappings("gggggggA") is .None
+    assert decode_mappings("ggggggggggggggggggggggggggA") is .None
+    // The largest value of 32 bits is fine.
+    assert decode_mappings("+/////D") is .Some(_)
+}
+
+test "identity_map and line_map" {
+    let map = identity_map("a.js", "one\ntwo\nthree", 5)
+    assert map.version == 3 && map.sources.len() == 1
+    for i in 0..5 {
+        let want: u64 = if i < 2 { i } else { 2 }
+        expect_origin(lookup_position(map, i, 0), "a.js", want, 0)
+    }
+    expect_origin(lookup_position(map, 1, 40), "a.js", 1, 0)
+    assert lookup_position(map, 5, 0) is .None
+    assert identity_map("a.js", "x", 0).mappings == ""
+
+    let mapped = line_map("b.js", "p\nq\nr", [2, -1, 0])
+    expect_origin(lookup_position(mapped, 0, 3), "b.js", 2, 0)
+    assert lookup_position(mapped, 1, 0) is .None
+    expect_origin(lookup_position(mapped, 2, 0), "b.js", 0, 0)
+}
+
+test "lookup takes the last segment at or before the column" {
+    let lines: Vec<Vec<Segment>> = [[seg(2, 0, 0, 0), seg(5, 0, 1, 1), bare(9), seg(12, 0, 2, 2), seg(20, 7, 0, 0)]]
+    let map = flat(["a.js"], [], [.None], lines)
+    assert lookup_position(map, 0, 1) is .None
+    expect_origin(lookup_position(map, 0, 2), "a.js", 0, 0)
+    expect_origin(lookup_position(map, 0, 4), "a.js", 0, 0)
+    expect_origin(lookup_position(map, 0, 5), "a.js", 1, 1)
+    assert lookup_position(map, 0, 10) is .None
+    expect_origin(lookup_position(map, 0, 19), "a.js", 2, 2)
+    // A source that isn't listed.
+    assert lookup_position(map, 0, 20) is .None
+    expect_origin(lookup_position(map, 0, 12), "a.js", 2, 2)
+    assert lookup_position(map, 0, std.u64.MAX) is .None
+}
+
+test "indexed maps encode and look up by section" {
+    let sections: Vec<IndexSection> = [
+        IndexSection { offset_line: 1, offset_column: 0, map: identity_map("a.js", "a\nb", 2) },
+        IndexSection { offset_line: 4, offset_column: 10, map: identity_map("b\"q.js", "c\n\u{e9}", 2) },
+    ]
+    let json = encode_indexed_map(sections)
+    assert json.starts_with(r#"{"version":3,"sections":[{"offset":{"line":1,"column":0},"map":{"version":3,"sources":["a.js"]"#)
+    assert json.contains(r#""offset":{"line":4,"column":10}"#)
+    let .Some(read) = read_sections(json) else {
+        assert false
+        return
+    }
+    assert read.len() == 2 && encode_indexed_map(read) == json
+
+    assert lookup_indexed(sections, 0, 0) is .None
+    expect_origin(lookup_indexed(sections, 1, 3), "a.js", 0, 0)
+    expect_origin(lookup_indexed(sections, 2, 0), "a.js", 1, 0)
+    assert lookup_indexed(sections, 3, 0) is .None
+    assert lookup_indexed(sections, 4, 9) is .None
+    expect_origin(lookup_indexed(sections, 4, 10), "b\"q.js", 0, 0)
+    // The column offset is only for the first line.
+    expect_origin(lookup_indexed(sections, 5, 0), "b\"q.js", 1, 0)
+}
+
+test "encode_source_map escapes and keeps null contents" {
+    let lines: Vec<Vec<Segment>> = [[bare(0)]]
+    let map = flat(["a\\b.js"], ["n\n"], [.None], lines)
+    assert encode_source_map(map) == r#"{"version":3,"sources":["a\\b.js"],"names":["n\n"],"sourcesContent":[null],"mappings":"A"}"#
+}
+
+priv fn bundle_fixture() -> str {
+    let a_name = Segment { gen_col: 4, has_source: true, orig_line: 1, orig_col: 2, has_name: true }
+    let a: Vec<Vec<Segment>> = [[seg(0, 0, 0, 0), a_name], [seg(0, 0, 2, 0)]]
+    let b: Vec<Vec<Segment>> = [[Segment { gen_col: 0, has_source: true, orig_line: 3, orig_col: 5, has_name: true }]]
+    encode_indexed_map([
+        IndexSection { offset_line: 0, offset_column: 0, map: flat(["a.js"], ["alpha"], [.Some("A")], a) },
+        IndexSection { offset_line: 10, offset_column: 0, map: flat(["b.js"], ["alpha"], [.None], b) },
+    ])
+}
+
+test "compose_maps follows both maps and keeps the last segment of an offset" {
+    let code: Vec<Vec<Segment>> = [[
+        seg(0, 0, 0, 0),
+        // Three for offset 8: only the last one counts, and it alone adds to the tables.
+        seg(8, 0, 10, 0), seg(8, 0, 1, 0), seg(8, 0, 0, 4),
+        seg(12, 0, 10, 7),
+        seg(20, 0, 5, 0),
+        bare(24),
+    ]]
+    let compiled = "{\"version\":3,\"sources\":[\"bundle.js\"],\"mappings\":\"${encode_mappings(code)}\",\"x_hermes\":{\"k\":[1,2]},\"names\":[]}"
+    let .Some(json) = compose_maps(bundle_fixture(), compiled) else {
+        assert false
+        return
+    }
+    let want: Vec<Vec<Segment>> = [[
+        seg(0, 0, 0, 0),
+        Segment { gen_col: 8, has_source: true, orig_line: 1, orig_col: 2, has_name: true },
+        Segment { gen_col: 12, has_source: true, source: 1, orig_line: 3, orig_col: 5, has_name: true },
+        bare(20),
+        bare(24),
+    ]]
+    let expected = "{\"version\":3,\"sources\":[\"a.js\",\"b.js\"],\"mappings\":\"${encode_mappings(want)}\",\"x_hermes\":{\"k\":[1,2]},\"names\":[\"alpha\"],\"sourcesContent\":[\"A\",null]}"
+    assert json == expected
+}
+
+test "compose_maps takes a flat bundle map and rejects bad input" {
+    let bundle = encode_source_map(identity_map("a.js", "x\ny", 2))
+    let .Some(json) = compose_maps(bundle, r#"{"version":3,"mappings":"AACA"}"#) else {
+        assert false
+        return
+    }
+    assert json == r#"{"version":3,"mappings":"AACA","sources":["a.js"],"names":[],"sourcesContent":["x\ny"]}"#
+    assert compose_maps("{", r#"{"mappings":""}"#) is .None
+    assert compose_maps(bundle, "[") is .None
+    assert compose_maps(bundle, "{}") is .None
+    assert compose_maps(bundle, r#"{"mappings":"!"}"#) is .None
+    assert compose_maps("{}", r#"{"mappings":""}"#) is .None
+    assert compose_maps(r#"{"sources":[],"mappings":"g"}"#, r#"{"mappings":"AAAA"}"#) is .None
+    assert compose_maps(r#"{"sections":[{"offset":{"line":0},"map":{}}]}"#, r#"{"mappings":""}"#) is .None
+}
+
+priv fn app_bundle() -> str {
+    let app: Vec<Vec<Segment>> = [[seg(0, 0, 0, 0), seg(6, 0, 2, 4)]]
+    let react: Vec<Vec<Segment>> = [[seg(0, 0, 0, 0)]]
+    encode_indexed_map([
+        IndexSection { offset_line: 0, offset_column: 0, map: flat(
+            ["/[metro-project]/node_modules/react/index.js"], [], [.Some("react();")], react) },
+        IndexSection { offset_line: 3, offset_column: 0, map: flat(
+            ["/[metro-project]/App.js"], [], [.Some("one\ntwo\n\tif (x) boom()\nfour\n\nsix\nseven")], app) },
+    ])
+}
+
+test "symbolicate_json maps, collapses and draws the frame" {
+    let body = r#"{"stack":[{"file":"http://h/i.bundle","lineNumber":1,"column":3,"methodName":"r","arguments":[]},{"file":"http://h/i.bundle","lineNumber":4,"column":9,"methodName":"boom"},{"file":"[native code]","lineNumber":null,"column":null,"methodName":"n"},{"file":"http://h/i.bundle","lineNumber":99,"column":0,"methodName":"gone"},{"methodName":"bare"}]}"#
+    let .Some(json) = symbolicate_json(body, app_bundle()) else {
+        assert false
+        return
+    }
+    let frames: Vec<str> = [
+        r#"{"file":"/[metro-project]/node_modules/react/index.js","lineNumber":1,"column":0,"methodName":"r","arguments":[],"collapse":true}"#,
+        r#"{"file":"/[metro-project]/App.js","lineNumber":3,"column":4,"methodName":"boom","collapse":false}"#,
+        r#"{"file":"[native code]","lineNumber":null,"column":null,"methodName":"n","collapse":false}"#,
+        r#"{"file":"http://h/i.bundle","lineNumber":99,"column":0,"methodName":"gone","collapse":false}"#,
+        r#"{"methodName":"bare","collapse":false}"#,
+    ]
+    let content = "  1 | one\\n  2 | two\\n> 3 | \\tif (x) boom()\\n    | \\t   ^\\n  4 | four\\n  5 |\\n  6 | six"
+    let want = "{\"stack\":[${std.text.join(frames, ",")}],\"codeFrame\":{\"content\":\"$content\",\"location\":{\"row\":3,\"column\":4},\"fileName\":\"/[metro-project]/App.js\"}}"
+    assert json == want
+}
+
+test "symbolicate_json takes a flat map and has no frame without contents" {
+    let lines: Vec<Vec<Segment>> = [[seg(5, 0, 0, 1)]]
+    let bundle = encode_source_map(flat(["node_modules/scheduler/s.js"], [], [.Some("s")], lines))
+    // A column before the line's first segment takes that segment.
+    let .Some(json) = symbolicate_json(r#"{"stack":[{"file":"b","lineNumber":1}]}"#, bundle) else {
+        assert false
+        return
+    }
+    assert json == r#"{"stack":[{"file":"node_modules/scheduler/s.js","lineNumber":1,"column":1,"collapse":true}],"codeFrame":{"content":"> 1 | s\n    |  ^","location":{"row":1,"column":1},"fileName":"node_modules/scheduler/s.js"}}"#
+    let bare_map = encode_source_map(flat(["a.js"], [], [.None], lines))
+    let none = symbolicate_json(r#"{"stack":[{"file":"b","lineNumber":1}]}"#, bare_map) ?? ""
+    assert none.ends_with(r#""codeFrame":null}"#)
+    let empty = symbolicate_json(r#"{"stack":[]}"#, bundle) ?? ""
+    assert empty == r#"{"stack":[],"codeFrame":null}"#
+}
+
+test "symbolicate_json rejects malformed input" {
+    let bundle = app_bundle()
+    for body in ["", "{", "[]", "{}", r#"{"stack":{}}"#, r#"{"stack":[1]}"#, r#"{"stack":[]} x"#] {
+        assert symbolicate_json(body, bundle) is .None
+    }
+    let body = r#"{"stack":[{"file":"b","lineNumber":1,"column":0}]}"#
+    assert symbolicate_json(body, "nope") is .None
+    assert symbolicate_json(body, r#"{"sources":["a"],"mappings":"!"}"#) is .None
+}
+
+test "code_frame cuts long lines and counts UTF-16 units" {
+    let long: str = ""
+    for _ in 0..300 { long.push("a") }
+    let frame = code_frame(long, 1, 200)
+    let lines = frame.split("\n")
+    // Units 120..300 of the line, and the caret under unit 200.
+    assert lines[0].len() == 6 + 180
+    assert lines[1].len() == 6 + 80 + 1
+    assert code_frame("\u{1F600}x", 1, 2) == "> 1 | \u{1F600}x\n    |   ^"
+    // A column inside a surrogate pair, and one past the end.
+    assert code_frame("\u{1F600}x", 1, 1) == "> 1 | \u{1F600}x\n    |  ^"
+    assert code_frame("\ta", 1, 4) == "> 1 | \ta\n    | \t   ^"
+    assert code_frame("a\r\nb\rc\u{2028}d", 4, 0) == "  2 | b\n  3 | c\n> 4 | d\n    | ^"
+    assert code_frame("a", 2, 0) == ""
+}
+
+priv fn frame_body(file: str) -> str {
+    "{\"stack\":[{\"file\":\"$file\",\"lineNumber\":4,\"column\":9}]}"
+}
+
+test "symbolicate_for_bundle maps only the frames of its bundle" {
+    let bundle = app_bundle()
+    let mine: Vec<str> = [
+        "http://localhost:8081/src/index.bundle?platform=ios&dev=true&revision=r1",
+        "https://10.0.0.2:8081/src/index.bundle",
+        "/src/index.bundle?platform=&revision=",
+        "http://localhost:8081/src/index.bundle//&platform=ios&dev=true",
+        "http://localhost:8081/src/index.bundle?dev=true#x",
+    ]
+    for file in mine {
+        for entry in ["src/index", "/src/index.bundle"] {
+            let json = symbolicate_for_bundle(bundle, entry, "ios", "r1", frame_body(file))
+            assert json.contains(r#""file":"/[metro-project]/App.js","lineNumber":3,"column":4"#)
+        }
+    }
+    let foreign: Vec<str> = [
+        "https://other.example/vendor.js",
+        "https://other.example/src/index.js",
+        "http://localhost:8081/other.bundle?platform=ios",
+        "http://localhost:8081/src/index.bundle?platform=android",
+        "http://localhost:8081/src/index.bundle//&platform=android",
+        "http://localhost:8081/src/index.bundle?platform=ios&revision=r2",
+        "http://localhost:8081/src/index",
+        "http://localhost:8081?x=/src/index.bundle",
+        "src/index.bundle",
+        "[native code]",
+        "address at /data/app/index.android.bundle",
+    ]
+    for file in foreign {
+        let json = symbolicate_for_bundle(bundle, "src/index", "ios", "r1", frame_body(file))
+        let want = "{\"stack\":[{\"file\":\"$file\",\"lineNumber\":4,\"column\":9,\"collapse\":false}],\"codeFrame\":null}"
+        assert json == want
+    }
+    // An empty expected platform and revision are not compared.
+    let any = symbolicate_for_bundle(bundle, "index", "", "", frame_body("/index.bundle?platform=ios&revision=z"))
+    assert any.contains("App.js")
+    let vendor = symbolicate_for_bundle(bundle, "index", "", "", frame_body("https://o/node_modules/react/v.js"))
+    assert vendor.contains(r#""collapse":true"#)
+    assert symbolicate_for_bundle(bundle, "index", "", "", "{") == ""
+    assert symbolicate_for_bundle("nope", "index", "", "", r#"{"stack":[]}"#) == ""
+}
+
+test "identity_map and code_frame split lines as JavaScript does" {
+    let want: Vec<Vec<Segment>> = [[seg(0, 0, 0, 0)], [seg(0, 0, 1, 0)], [seg(0, 0, 2, 0)]]
+    assert identity_map("a", "a\rb\u{2028}c", 3).mappings == encode_mappings(want)
+    assert identity_map("a", "a\r\nb\u{2029}c", 3).mappings == encode_mappings(want)
+    assert identity_map("a", "a\nb\nc", 3).mappings == encode_mappings(want)
+    assert code_frame("a\u{2029}b", 2, 0) == "  1 | a\n> 2 | b\n    | ^"
+}
+
+test "codeFrame prefers a frame that is not collapsed, wherever it stands" {
+    let lines: Vec<Vec<Segment>> = [[seg(0, 0, 0, 0)]]
+    let map = encode_indexed_map([
+        IndexSection { offset_line: 0, offset_column: 0, map: flat(["node_modules/react/a.js"], [], [.Some("r")], lines) },
+        IndexSection { offset_line: 1, offset_column: 0, map: flat(["node_modules/react/b.js"], [], [.Some("s")], lines) },
+        IndexSection { offset_line: 2, offset_column: 0, map: flat(["App.js"], [], [.Some("t")], lines) },
+    ])
+    let all = symbolicate_json(r#"{"stack":[{"file":"b","lineNumber":1},{"file":"b","lineNumber":2},{"file":"b","lineNumber":3}]}"#, map) ?? ""
+    assert all.ends_with(r#""fileName":"App.js"}}"#)
+    let folded = symbolicate_json(r#"{"stack":[{"file":"b","lineNumber":1},{"file":"b","lineNumber":2}]}"#, map) ?? ""
+    assert folded.ends_with(r#""fileName":"node_modules/react/a.js"}}"#)
+}
+
+priv fn section_at(line: u64, column: u64) -> IndexSection {
+    IndexSection { offset_line: line, offset_column: column, map: identity_map("a.js", "a", 1) }
+}
+
+test "indexed maps with unsorted or repeated offsets are rejected" {
+    for column in [5u64, 4u64] {
+        let json = encode_indexed_map([section_at(0, 5), section_at(0, column)])
+        assert read_sections(json) is .None
+        assert lookup_indexed([section_at(0, 5), section_at(0, column)], 0, 9) is .None
+        assert compose_maps(json, r#"{"mappings":"AAAA"}"#) is .None
+        assert symbolicate_json(r#"{"stack":[]}"#, json) is .None
+    }
+    assert read_sections(encode_indexed_map([section_at(0, 5), section_at(1, 0)])) is .Some(_)
+    assert read_sections(encode_indexed_map([section_at(1, 0), section_at(0, 5)])) is .None
+}

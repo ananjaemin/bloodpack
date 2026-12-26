@@ -1,0 +1,92 @@
+namespace bp_transform
+
+priv struct Binding { id:str, a:u64, b:u64 }
+priv fn pattern(t:Vec<Token>,i:u64,mut ids:Vec<str>) {
+    let a = i
+    if t[a].raw == "..." { a += 1 }
+    let obj = t[a].raw == "{"
+    if !obj && t[a].raw != "[" {
+        if word(byte(t[a].raw,0)) { ids.push(t[a].raw.clone()) }
+        return
+    }
+    let j = a+1
+    while j < t[a].pair {
+        let colon = next_token(t,j)
+        if obj && t[colon].raw == ":" { pattern(t,colon+1,mut ids) }
+        else if t[j].raw != "," { pattern(t,j,mut ids) }
+        while j < t[a].pair && t[j].raw != "," { j = next_token(t,j) }
+        j += 1
+    }
+}
+priv fn declarators(t:Vec<Token>,start:u64,end:u64) -> Vec<str> {
+    let ids = Vec.new<str>()
+    let j = start
+    while j < end {
+        pattern(t,j,mut ids)
+        while j < end && t[j].raw != "," {
+            if t[j].raw == ";" || t[j].raw == ")" || t[j].raw == "}" ||
+                j > start && t[j].line > t[j-1].line && word(byte(t[j].raw,0)) && t[j-1].raw != "=" { return ids }
+            j = next_token(t,j)
+        }
+        j += 1
+    }
+    ids
+}
+priv fn statement_end(t:Vec<Token>,start:u64) -> u64 {
+    if t[start].raw == "{" { return next_token(t,start) }
+    let i = start
+    while i < t.len()-8 && t[i].raw != ";" && t[i].raw != "," && (t[i].pair == 0 || t[i].pair > i) {
+        i = next_token(t,i)
+    }
+    i
+}
+priv fn scopes(t:Vec<Token>) -> Vec<Binding> {
+    let result = Vec.new<Binding>()
+    let limit = t.len()-8
+    let functions = Vec.filled<bool>(t.len(),false)
+    for i in 1..limit {
+        let p = t[i].raw
+        let prev = t[i-1].raw
+        let ids = Vec.new<str>()
+        let a = t[i].parent
+        let b = if a == 0 { limit } else { t[a].pair }
+        if p == "(" && !control(prev) && t[i].pair > i {
+            let body = t[i].pair+1
+            if t[body].raw == "=>" { body += 1 }
+            if t[body-1].raw != "=>" && t[body].raw != "{" { continue }
+            if prev != "catch" { functions[body] = true }
+            ids = declarators(t,i+1,t[i].pair)
+            a = i
+            b = statement_end(t,body)
+        } else if p == "=>" && prev != ")" {
+            ids.push(prev.clone())
+            a = i-1
+            b = statement_end(t,i+1)
+            functions[i+1] = true
+        } else if variable(p) && prev != "." && t[i+1].raw != ":" {
+            if p == "var" {
+                while a > 0 && !functions[a] { a = t[a].parent }
+                b = if a == 0 { limit } else { t[a].pair }
+            } else if a > 0 && t[a-1].raw == "for" { b = statement_end(t,t[a].pair+1) }
+            ids = declarators(t,i+1,limit)
+        } else if (p == "class" || p == "function") && prev != "." {
+            let name = if t[i+1].raw == "*" { i+2 } else { i+1 }
+            if !word(byte(t[name].raw,0)) { continue }
+            ids.push(t[name].raw.clone())
+            if prev == "=" || prev == "(" || prev == ":" || prev == "," || prev == "return" {
+                a = name
+                let body = name+1
+                while body < limit && t[body].raw != "{" { body = next_token(t,body) }
+                b = next_token(t,body)
+            }
+        }
+        for id in ids { result.push(Binding {id:id.clone(),a,b}) }
+    }
+    result
+}
+priv fn hidden(bindings:Vec<Binding>,i:u64,id:str) -> bool {
+    for item in bindings {
+        if item.a <= i && i < item.b && item.id == id { return true }
+    }
+    false
+}

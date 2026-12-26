@@ -8,5 +8,8 @@ Package {
         Dep { name: "bp_extract", caps: [] }
         Dep { name: "bp_watch", caps: [.Clock, .Env, .Fs, .Net], allow_ffi: true }
         Dep { name: "bp_hmr", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "bp_sourcemap", caps: [] }
+        Dep { name: "bp_transform", caps: [] }
+        Dep { name: "bp_bundle", caps: [.Clock, .Env, .Fs, .Process, .Random] }
     ]
 }

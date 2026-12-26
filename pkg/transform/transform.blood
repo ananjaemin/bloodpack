@@ -1,0 +1,66 @@
+namespace bp_transform
+
+@derive(Copy, std.Eq)
+pub enum JsxRuntime { Classic, Automatic }
+pub struct TransformOptions {
+    pub filename: str
+    pub platform: str = "ios"
+    pub dev: bool = true
+    pub jsx: JsxRuntime = .Classic
+    pub fold_platform: bool = true
+    /// Empty selects standalone CommonJS. A nonempty map must cover every static runtime dependency.
+    pub dep_map: Vec<(str, u64)> = []
+}
+pub struct TransformOutput { pub code: str, pub is_esm: bool, pub uses_jsx: bool, pub orig_lines: Vec<i64>, pub synthetic_deps: Vec<str> }
+pub struct TransformError { pub message: str, pub line: u64, pub column: u64 }
+
+priv fn invalid(t: Token) -> TransformError {
+    TransformError {message:"Malformed or excessively nested input",line:t.line,column:t.column}
+}
+priv fn pad(mut out: str, s: str, spaces: bool) {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if separator(s,i) { out.push(s[i..i+3]) }
+        else if c == 10 || c == 13 { out.push_byte(c) }
+        else if i >= 1 && separator(s,i-1) || i >= 2 && separator(s,i-2) { continue }
+        else if spaces { out.push(" ") }
+    }
+}
+priv fn jsx_file(f:str) -> bool {
+    f.ends_with(".jsx") || f.ends_with(".tsx") || f.ends_with(".js") || f.ends_with(".mjs") || f.ends_with(".cjs")
+}
+priv fn runtime_name(o:TransformOptions) -> str {
+    if o.dev { "react/jsx-dev-runtime" } else { "react/jsx-runtime" }
+}
+priv fn line_count(s:str) -> u64 {
+    let count:u64 = 1
+    for i in 0..s.len() {
+        if newline(s,i) && !(s.byte(i) == 10 && i > 0 && s.byte(i-1) == 13) { count += 1 }
+    }
+    count
+}
+pub fn transform(source: str, options: TransformOptions) -> TransformOutput fails { TransformError } {
+    let s = if byte(source,0) == 239 && byte(source,1) == 187 && byte(source,2) == 191 { source[3..source.len()].clone() } else { source.clone() }
+    if options.filename.ends_with(".json") {
+        try { let _ = std.json.format_pretty(s)? } catch {
+            std.json.Bad { .. } => fail TransformError {message:"Invalid JSON",line:1,column:0}
+        }
+        let lines = Vec.new<i64>()
+        for k in 0..line_count(s) { lines.push(k.to_i64()) }
+        return TransformOutput {code:"module.exports = $s;", is_esm:false,uses_jsx:false,orig_lines:lines,synthetic_deps:[]}
+    }
+    let jsx = jsx_file(options.filename)
+    let t = lex(s,jsx)
+    let uses = false
+    for i in 1..t.len()-8 {
+        let p = t[i].raw
+        if p == "" || (p == ")" || p == "}" || p == "]") && t[i].pair == 0 { fail invalid(t[i]) }
+        if p == "<jsx" { uses = true }
+    }
+    let js = if uses { render(s,t,1,t.len()-8,0,s.len(),options.jsx,0)? } else { s.clone() }
+    let plain = strip(js,lex(js,false),0)?
+    let code = lower(plain,lex(plain,false),options,uses)?
+    let deps = Vec.new<str>()
+    if uses && options.jsx == .Automatic { deps.push(runtime_name(options)) }
+    TransformOutput {code:code.text,is_esm:code.esm,uses_jsx:uses,orig_lines:code.lines,synthetic_deps:deps}
+}

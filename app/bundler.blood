@@ -1,0 +1,415 @@
+/// The bundling pipeline: resolve, extract, transform, assemble, and map back to the sources.
+/// `bloodpack bundle` runs it once. `bloodpack serve` runs it again after each edit with the same
+/// `BuildState`, so that a module keeps its ID and unchanged files are not transformed again.
+namespace bloodpack
+
+/// Why an app cannot be bundled, in words for the terminal and for the error screen of the app.
+pub struct AppBuildError { pub message: str }
+
+/// `root` is a real path, and `entry_abs` an absolute one. `entry_rel` is how messages name the entry.
+pub struct BuildOptions {
+    pub root: str
+    pub entry_abs: str
+    pub entry_rel: str
+    pub platform: str = "ios"
+    pub dev: bool = true
+    pub jsx: bp_transform.JsxRuntime = .Classic
+    pub source_map_url: Option<str> = .None
+    pub cache_dir: Option<str> = .None
+}
+
+pub struct BuiltBundle {
+    pub code: str
+    pub source_map: str
+    pub inverse_json: str
+    pub assets: Vec<bp_bundle.AssetInfo>
+    pub modules: Vec<bp_bundle.BundleModule>
+    pub module_count: u64
+    pub entry_id: u64
+}
+
+/// Changes whenever `bp_transform` gives other output for the same input, so that old entries on
+/// disk are not used again.
+priv const TRANSFORM_CACHE_VERSION: str = "bp-transform-1"
+
+/// What `asset_module_js` requires. A project without React Native gets `ASSET_REGISTRY_CODE`.
+priv const ASSET_REGISTRY: str = "react-native/Libraries/Image/AssetRegistry"
+priv const ASSET_REGISTRY_CODE: str = "module.exports = { registerAsset: function(asset) { return asset; } };"
+
+// Modules without a file. No absolute path looks like these.
+priv const VIRTUAL_EMPTY: str = "bloodpack:empty"
+priv const VIRTUAL_ASSET_REGISTRY: str = "bloodpack:asset-registry"
+priv const VIRTUAL_MISSING: str = "bloodpack:missing/"
+
+/// How `bp_transform` begins the message for a dependency that `dep_map` lacks. The literal follows.
+priv const MISSING_DEPENDENCY: str = "Missing dependency "
+
+@derive(std.Json)
+priv struct Transformed {
+    code: str
+    lines: Vec<i64>
+    /// Whether the code calls the automatic JSX runtime.
+    jsx_runtime: bool
+}
+
+priv struct Edge {
+    request: str
+    mode: str
+    weak: bool
+}
+
+/// The last result for a file. It holds as long as the text and the dependency map are the same.
+priv struct Memo {
+    source: str
+    edges: Vec<Edge>
+    deps_key: str
+    output: Transformed
+}
+
+/// What one build leaves for the next.
+pub struct BuildState {
+    priv ids: Map<str, u64>
+    priv next_id: u64
+    priv memo: Map<str, Memo>
+}
+
+pub fn BuildState.new() -> BuildState { BuildState { ids: Map.new(), next_id: 0, memo: Map.new() } }
+
+priv fn BuildState.id_of(mut s: BuildState, path: str) -> u64 {
+    if s.ids.get_cloned(path) is .Some(id) { return id }
+    let id = s.next_id
+    s.next_id += 1
+    s.ids.insert(path.clone(), id)
+    id
+}
+
+/// The dependencies of one module. `dep_map` leads from a specifier to a slot, and `targets` has the
+/// path, or the name of a virtual module, for each slot.
+priv struct Slots {
+    dep_map: Vec<(str, u64)>
+    targets: Vec<str>
+}
+
+priv fn Slots.find(s: Slots, request: str) -> Option<u64> {
+    for entry in s.dep_map {
+        let (known, slot) = entry
+        if known == request { return .Some(slot) }
+    }
+    .None
+}
+
+priv fn Slots.add(mut s: Slots, request: str, move target: str) {
+    s.dep_map.push((request.clone(), s.targets.len()))
+    s.targets.push(target)
+}
+
+/// A module on its way into the bundle. `lines` is empty where the code is the source itself.
+priv struct Loaded {
+    rel_path: str
+    source: str
+    code: str
+    lines: Vec<i64>
+    targets: Vec<str>
+}
+
+priv fn build_error(message: str) -> AppBuildError { AppBuildError { message: message.clone() } }
+
+/// `path` as messages, the bundle and its map name it.
+priv fn shown(root: str, path: str) -> str {
+    if path.starts_with("/") { std.path.relative(root, path) } else { path.clone() }
+}
+
+/// Whether `bp_transform` reads JSX in the file.
+priv fn may_have_jsx(path: str) -> bool {
+    path.ends_with(".tsx") || path.ends_with(".jsx") || path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".cjs")
+}
+
+priv fn jsx_runtime_name(dev: bool) -> str { if dev { "react/jsx-dev-runtime" } else { "react/jsx-runtime" } }
+
+/// The path or virtual module for a request, or `.None` when nothing fits.
+priv fn find_target(mut session: bp_resolver.Session, opts: BuildOptions, from: str, request: str, mode: str) -> Option<str>
+    needs { std.sys.Fs }
+{
+    let path = session.resolve(opts.root, from, request, opts.platform, mode)?
+    .Some(if path == bp_resolver.EMPTY_MODULE { VIRTUAL_EMPTY.clone() } else { path })
+}
+
+priv fn cannot_resolve(opts: BuildOptions, from: str, request: str) -> AppBuildError {
+    build_error("Cannot resolve '$request' from ${shown(opts.root, from)} (${opts.platform})")
+}
+
+priv fn extract_edges(source: str, path: str) -> Vec<Edge> {
+    let edges: Vec<Edge> = []
+    for edge in bp_extract.extract(source, path).edges {
+        let mode: str = match edge.mode { .Import => "import", .Require => "require" }
+        edges.push(Edge { request: edge.request.clone(), mode, weak: edge.weak })
+    }
+    edges
+}
+
+/// The slots of the edges. A specifier has one slot, whatever ways the module names it.
+priv fn resolve_edges(mut session: bp_resolver.Session, opts: BuildOptions, path: str, edges: Vec<Edge>, is_asset: bool) -> Slots
+    needs { std.sys.Fs } fails { AppBuildError }
+{
+    let slots = Slots { dep_map: [], targets: [] }
+    for edge in edges {
+        if slots.find(edge.request).is_some() { continue }
+        let found = find_target(mut session, opts, path, edge.request, edge.mode)
+        let target: str = if found is .Some(file) { file.clone() }
+            else if is_asset && edge.request == ASSET_REGISTRY { VIRTUAL_ASSET_REGISTRY.clone() }
+            else if edge.weak { "$VIRTUAL_MISSING${edge.request}" }
+            else { fail cannot_resolve(opts, path, edge.request) }
+        slots.add(edge.request, target)
+    }
+    slots
+}
+
+priv fn deps_key_of(dep_map: Vec<(str, u64)>) -> str {
+    let out: str = ""
+    for entry in dep_map {
+        let (request, slot) = entry
+        out.push("$slot ${std.json.encode(request)}\n")
+    }
+    out
+}
+
+/// `.None` for an entry that does not read back, which is then made again.
+priv fn read_transformed(bytes: [u8]) -> Option<Transformed> {
+    try { .Some(std.json.decode<Transformed>(std.bytes.to_str(bytes)?)?) } catch {
+        std.Malformed { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// `bp_transform` for one file, or its result from the disk.
+priv fn transform_cached(opts: BuildOptions, path: str, source: str, dep_map: Vec<(str, u64)>) -> Result<Transformed, bp_transform.TransformError>
+    needs { std.sys.Fs, std.sys.Random }
+{
+    let key: Vec<str> = []
+    if opts.cache_dir is .Some(_) {
+        let names = path.split(".")
+        let jsx: str = if opts.jsx == .Automatic { "automatic" } else { "classic" }
+        // The transform reads the extension of the file and nothing else of its path.
+        key = [TRANSFORM_CACHE_VERSION.clone(), names[names.len() - 1].clone(), source.clone(), opts.platform.clone(), "${opts.dev}", jsx, deps_key_of(dep_map)]
+    }
+    if opts.cache_dir is .Some(dir) {
+        if (bp_bundle.DiskCache { dir: dir.clone() }).get(key) is .Some(bytes) {
+            if read_transformed(bytes) is .Some(known) { return .Ok(known.clone()) }
+        }
+    }
+    let options = bp_transform.TransformOptions {
+        filename: path.clone(),
+        platform: opts.platform.clone(),
+        dev: opts.dev,
+        jsx: opts.jsx,
+        fold_platform: true,
+        // An empty map stands for CommonJS that keeps `require`, which a bundle does not have. This
+        // entry matches no specifier, so the transform reports what the extractor did not see.
+        dep_map: if dep_map.is_empty() { [("\0", 0)] } else { dep_map.clone() },
+    }
+    let made = (try bp_transform.transform(source, options))?
+    let output = Transformed { code: made.code.clone(), lines: made.orig_lines.clone(), jsx_runtime: !made.synthetic_deps.is_empty() }
+    if opts.cache_dir is .Some(dir) {
+        // A cache that cannot be written only costs time.
+        let _ = try (bp_bundle.DiskCache { dir: dir.clone() }).put(key, std.json.encode(output))
+    }
+    .Ok(output)
+}
+
+/// Transforms a module and gives slots to the dependencies that only the transform knows.
+priv fn transform_module(mut session: bp_resolver.Session, opts: BuildOptions, path: str, source: str, mut slots: Slots) -> Transformed
+    needs { std.sys.Fs, std.sys.Random } fails { AppBuildError }
+{
+    loop {
+        match transform_cached(opts, path, source, slots.dep_map) {
+            .Ok(output) => return output.clone(),
+            .Err(e) => {
+                let place = "${shown(opts.root, path)}:${e.line}:${e.column}"
+                if !e.message.starts_with(MISSING_DEPENDENCY) { fail build_error("$place: ${e.message}") }
+                let raw: str = e.message[MISSING_DEPENDENCY.len()..].clone()
+                if raw.is_empty() { fail build_error("$place: ${e.message}") }
+                let request: str = raw.clone()
+                let written: str = raw.clone()
+                let first = raw.byte(0)
+                if first == '"' || first == '\'' || first == '`' {
+                    let edges = extract_edges("require($raw)", "missing.js")
+                    written = if raw.len() >= 2 { raw[1..raw.len() - 1].clone() } else { "" }
+                    if edges.len() != 1 { fail build_error("$place: ${e.message}") }
+                    request = edges[0].request.clone()
+                }
+                if slots.find(written).is_some() { fail build_error("$place: ${e.message}") }
+                if slots.find(request) is .Some(slot) {
+                    slots.dep_map.push((written, slot))
+                    continue
+                }
+                let mode: str = if request == jsx_runtime_name(opts.dev) { "import" } else { "require" }
+                let .Some(target) = find_target(mut session, opts, path, request, mode) else { fail cannot_resolve(opts, path, request) }
+                slots.add(written, target)
+            }
+        }
+    }
+}
+
+priv fn load_code(mut session: bp_resolver.Session, mut state: BuildState, opts: BuildOptions, path: str, move source: str, is_asset: bool) -> Loaded
+    needs { std.sys.Fs, std.sys.Random } fails { AppBuildError }
+{
+    let filename: str = if is_asset { "$path.js" } else { path.clone() }
+    let previous = state.memo.remove(path)
+    let known: Option<Memo> = if previous is .Some(memo) && memo.source == source { previous } else { .None }
+    let edges = if known is .Some(memo) { memo.edges.clone() } else { extract_edges(source, filename) }
+    let slots = resolve_edges(mut session, opts, path, edges, is_asset)?
+    // Only the transform knows whether a `<` is JSX, so the runtime is a guess that may go again.
+    let guess: Option<u64> = .None
+    if opts.jsx == .Automatic && !is_asset && may_have_jsx(path) && source.contains("<") {
+        let runtime = jsx_runtime_name(opts.dev)
+        if slots.find(runtime).is_none() {
+            if find_target(mut session, opts, path, runtime, "import") is .Some(target) {
+                guess = .Some(slots.targets.len())
+                slots.add(runtime, target.clone())
+            }
+        }
+    }
+    let deps_key = deps_key_of(slots.dep_map)
+    let output = if known is .Some(memo) && memo.deps_key == deps_key { memo.output.clone() }
+        else { transform_module(mut session, opts, filename, source, mut slots)? }
+    if guess is .Some(slot) && !output.jsx_runtime && slot + 1 == slots.targets.len() { slots.targets.truncate(slot) }
+    // Slots that the transform asked for are not in `deps_key`, so such a module is made again.
+    if deps_key_of(slots.dep_map) == deps_key {
+        state.memo.insert(path.clone(), Memo { source: source.clone(), edges, deps_key, output: output.clone() })
+    }
+    let Transformed { code, lines, .. } = output
+    Loaded { rel_path: shown(opts.root, path), source, code, lines: if is_asset { [] } else { lines }, targets: slots.targets.clone() }
+}
+
+priv fn virtual_code(name: str) -> str {
+    if name == VIRTUAL_EMPTY { return "module.exports = {};" }
+    if name == VIRTUAL_ASSET_REGISTRY { return ASSET_REGISTRY_CODE.clone() }
+    let message = std.json.encode("Cannot find module '${name[VIRTUAL_MISSING.len()..]}'")
+    "throw new Error($message);"
+}
+
+priv fn load_module(mut session: bp_resolver.Session, mut state: BuildState, opts: BuildOptions, path: str,
+                    mut assets: Map<str, bp_bundle.AssetInfo>) -> Loaded
+    needs { std.sys.Fs, std.sys.Random } fails { AppBuildError }
+{
+    if !path.starts_with("/") {
+        let code = virtual_code(path)
+        return Loaded { rel_path: path.clone(), source: code.clone(), code, lines: [], targets: [] }
+    }
+    if bp_bundle.is_asset_ext(path) {
+        let asset = bp_bundle.resolve_asset(path, opts.root, opts.platform) catch {
+            std.sys.IoError { kind, .. } => fail build_error("Cannot read asset ${shown(opts.root, path)}: ${kind.message()}")
+        }
+        let js = bp_bundle.asset_module_js(asset)
+        // Two densities of one image can be two modules, but they are one asset.
+        let label = "${asset.file_system_location}/${asset.name}.${asset.asset_type}"
+        if !assets.contains(label) { assets.insert(label, asset) }
+        return load_code(mut session, mut state, opts, path, js, true)?
+    }
+    let source = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail build_error("Cannot read ${shown(opts.root, path)}: ${kind.message()}"),
+        std.Malformed { .. } => fail build_error("Cannot read ${shown(opts.root, path)}: it is not UTF-8"),
+    }
+    load_code(mut session, mut state, opts, path, source, false)?
+}
+
+/// The indexed map. Each module is a section that starts at the line of its code.
+priv fn map_of(spans: Vec<bp_bundle.ModuleSpan>, loaded: Map<u64, Loaded>) -> str {
+    let sections: Vec<bp_sourcemap.IndexSection> = Vec.with_capacity(spans.len())
+    for span in spans {
+        let .Some(m) = loaded.get_view(span.id) else { continue }
+        let map = if m.lines.is_empty() { bp_sourcemap.identity_map(m.rel_path, m.source, span.line_count - 2) }
+            else { bp_sourcemap.line_map(m.rel_path, m.source, m.lines) }
+        sections.push(bp_sourcemap.IndexSection { offset_line: span.start_line + 1, offset_column: 0, map })
+    }
+    bp_sourcemap.encode_indexed_map(sections)
+}
+
+/// Bundles an app once. The entry is module 0, and the others are numbered as they are found.
+pub fn build_bundle(opts: BuildOptions) -> BuiltBundle needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { AppBuildError } {
+    let state = BuildState.new()
+    rebuild_bundle(opts, mut state)?
+}
+
+/// `build_bundle` after an edit. A path keeps its ID for as long as it stays in the bundle. One that
+/// comes back later gets a new ID, because a running app still has the old module under the old one.
+pub fn rebuild_bundle(opts: BuildOptions, mut state: BuildState) -> BuiltBundle needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { AppBuildError } {
+    let session = bp_resolver.Session.new(.None, false)
+    // The resolver answers with real paths, so an import of the entry has to find the same one.
+    let entry = std.sys.Fs.resolve(opts.entry_abs) catch {
+        std.sys.IoError { kind, .. } => fail build_error("Cannot read entry ${opts.entry_rel}: ${kind.message()}")
+    }
+    let entry_id = state.id_of(entry)
+    let queue: Vec<str> = [entry.clone()]
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(entry)
+    let assets: Map<str, bp_bundle.AssetInfo> = Map.new()
+    let loaded: Map<u64, Loaded> = Map.new()
+    let modules: Vec<bp_bundle.BundleModule> = []
+    let at: u64 = 0
+    while at < queue.len() {
+        let path = queue[at].clone()
+        at += 1
+        let id = state.id_of(path)
+        let m = load_module(mut session, mut state, opts, path, mut assets)?
+        let dep_ids: Vec<u64> = []
+        for target in m.targets {
+            if seen.insert(target.clone()) { queue.push(target.clone()) }
+            dep_ids.push(state.id_of(target))
+        }
+        modules.push(bp_bundle.BundleModule { id, rel_path: m.rel_path.clone(), code: m.code.clone(), dep_ids })
+        loaded.insert(id, m)
+    }
+    drain_warnings(mut session)
+    let assembled = bp_bundle.assemble_bundle(modules, entry_id, bp_bundle.BundleOptions {
+        dev: opts.dev,
+        source_map_url: opts.source_map_url.clone(),
+        polyfills: [],
+    }) catch { bp_bundle.BundleError { message } => fail build_error(message) }
+    state.ids.retain { path, _id => seen.contains(path) }
+    state.memo.retain { path, _memo => seen.contains(path) }
+    let bp_bundle.AssembledBundle { code, spans, inverse_json, .. } = assembled
+    let found: Vec<bp_bundle.AssetInfo> = []
+    assets.for_each { _label, asset => found.push(asset.clone()) }
+    BuiltBundle {
+        code,
+        source_map: map_of(spans, loaded),
+        inverse_json,
+        assets: found,
+        module_count: modules.len(),
+        modules,
+        entry_id,
+    }
+}
+
+/// What an edit changed for an app that runs the build before it.
+pub struct BundleDiff {
+    pub added: Vec<bp_bundle.BundleModule>
+    pub modified: Vec<bp_bundle.BundleModule>
+    pub deleted: Vec<u64>
+}
+
+pub fn BundleDiff.is_empty(d: BundleDiff) -> bool { d.added.is_empty() && d.modified.is_empty() && d.deleted.is_empty() }
+
+pub fn index_modules(modules: Vec<bp_bundle.BundleModule>) -> Map<u64, bp_bundle.BundleModule> {
+    let out: Map<u64, bp_bundle.BundleModule> = Map.with_capacity(modules.len())
+    for m in modules { out.insert(m.id, m.clone()) }
+    out
+}
+
+pub fn diff_modules(before: Map<u64, bp_bundle.BundleModule>, after: Vec<bp_bundle.BundleModule>) -> BundleDiff {
+    let diff = BundleDiff { added: [], modified: [], deleted: [] }
+    let live: Set<u64> = Set.new()
+    for m in after {
+        let _ = live.insert(m.id)
+        if before.get_view(m.id) is .Some(old) {
+            if old.code != m.code || old.dep_ids != m.dep_ids { diff.modified.push(m.clone()) }
+        } else {
+            diff.added.push(m.clone())
+        }
+    }
+    for id in before.keys_view() {
+        if !live.contains(id) { diff.deleted.push(id) }
+    }
+    diff
+}

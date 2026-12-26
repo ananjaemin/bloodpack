@@ -1,0 +1,8 @@
+Package {
+    name: "bp_bundle"
+    caps: [.Clock, .Env, .Fs, .Process, .Random]
+    deps: [
+        Dep { name: "bp_graph", caps: [] }
+        Dep { name: "bp_resolver", caps: [.Fs] }
+    ]
+}

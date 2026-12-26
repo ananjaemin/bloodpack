@@ -1,0 +1,74 @@
+/// Results on disk under a digest of what they were made from. The integrity checks are those of
+/// Rattlepack's `bundle/hermes.cjs`.
+///
+/// An entry is `[key][SHA-256 of the body][body]`, and its name is the key in hexadecimal. Another
+/// input makes another entry, so whoever owns the directory decides when old ones go.
+namespace bp_bundle
+
+pub struct DiskCache { pub dir: str }
+
+priv const DIGEST: u64 = 32
+
+/// The length before each part keeps two parts from running into each other.
+priv fn key_of(parts: Vec<str>) -> [u8; 32] {
+    let hash = std.crypto.Sha256.new()
+    for part in parts {
+        hash.update("${part.len()}:")
+        hash.update(part)
+    }
+    hash.finish()
+}
+
+priv fn entry_path(c: DiskCache, key: [u8; 32]) -> str {
+    std.path.join(c.dir, "${std.enc.hex_str(key)}.bin")
+}
+
+/// A name that nobody can guess.
+priv fn random_name() -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let bytes = std.sys.Random.bytes(16) catch { std.os.Errno { code } => fail std.sys.io_of(code, "random") }
+    std.enc.hex_str(bytes)
+}
+
+/// What `put` stored under the same parts. `.None` also for an entry that is damaged, cut short or
+/// of another key.
+pub fn DiskCache.get(c: DiskCache, key_parts: Vec<str>) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let key = key_of(key_parts)
+    let data = try { std.sys.Fs.read(entry_path(c, key))? } catch { std.sys.IoError { .. } => return .None }
+    if data.len() < 2 * DIGEST { return .None }
+    let all = data.view_of()
+    let sum = std.crypto.sha256(all[2 * DIGEST..])
+    if !std.bytes.eq(all[..DIGEST], key) || !std.bytes.eq(all[DIGEST..2 * DIGEST], sum) { return .None }
+    .Some(data.slice(2 * DIGEST, data.len()))
+}
+
+/// Makes `dir` for this user only. One that exists keeps its mode.
+priv fn private_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir)? { return }
+    if std.path.parent_view(dir) is .Some(parent) { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => if !(e.kind is .Exists) { fail e } }
+}
+
+/// Stores `data`. Readers see the old entry or the new one, never a part, and only this user can.
+pub fn DiskCache.put(c: DiskCache, key_parts: Vec<str>, data: [u8]) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    private_dir(c.dir)?
+    let key = key_of(key_parts)
+    let entry = std.bytes.Bytes.with_capacity(2 * DIGEST + data.len())
+    entry.push_bytes(key)
+    entry.push_bytes(std.crypto.sha256(data))
+    entry.push_bytes(data)
+    let path = entry_path(c, key)
+    let temp = "$path.${random_name()?}"
+    write_private(temp, entry)?
+    errdefer { let _ = try std.sys.Fs.remove(temp) }
+    std.sys.Fs.rename(temp, path)?
+}
+
+/// Writes a new file with mode 0600, or leaves none.
+priv fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    let written = try std.sys.Fs.write_all(fd, bytes)
+    let closed = try std.sys.Fs.close(move fd)
+    errdefer { let _ = try std.sys.Fs.remove(path) }
+    written?
+    closed?
+}

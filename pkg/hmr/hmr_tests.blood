@@ -923,3 +923,65 @@ test "live symbolicate reads a chunked body" {
         s.close()
     }
 }
+
+/// Line 1 of the bundle, column 0, is line 3, column 4 of `/app/index.tsx`.
+priv fn indexed_map(source: str) -> str {
+    "{\"version\":3,\"sections\":[{\"offset\":{\"line\":0,\"column\":0},\"map\":{\"version\":3,\"sources\":[\"$source\"],\"sourcesContent\":[\"one\\ntwo\\n    boom()\"],\"names\":[],\"mappings\":\"AAEI\"}}]}"
+}
+
+priv fn stack_of(file: str) -> str {
+    "{\"stack\":[{\"file\":\"$file\",\"lineNumber\":1,\"column\":0}]}"
+}
+
+priv fn mapped_answer(source: str) -> str {
+    "{\"stack\":[{\"file\":\"$source\",\"lineNumber\":3,\"column\":4,\"collapse\":false}],\"codeFrame\":{\"content\":\"  1 | one\\n  2 | two\\n> 3 |     boom()\\n    |     ^\",\"location\":{\"row\":3,\"column\":4},\"fileName\":\"$source\"}}"
+}
+
+priv fn untouched_answer(file: str) -> str {
+    "{\"stack\":[{\"file\":\"$file\",\"lineNumber\":1,\"column\":0,\"collapse\":false}],\"codeFrame\":null}"
+}
+
+test "live symbolicate maps a stack onto the sources, also when chunked" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Clock.Live } {
+        let s = start()?
+        s.store.set_bundle("ios", "index.tsx", "boom()", indexed_map("/app/index.tsx"), "1")
+        let url = "http://localhost:8081/index.tsx.bundle?platform=ios&revision=1"
+        let body = stack_of(url)
+        assert post(mut s, body)?.ends_with(mapped_answer("/app/index.tsx"))
+        let head = request_line(s, "POST /symbolicate", "Transfer-Encoding: chunked\r\n")
+        // One chunk per byte, so every frame and the map are only reached through the joined body.
+        let chunked = head.clone()
+        for i in 0..body.len() {
+            let byte: view str = body[i..i + 1]
+            chunked.push("1\r\n$byte\r\n")
+        }
+        chunked.push("0\r\n\r\n")
+        assert roundtrip(mut s, chunked)?.ends_with(mapped_answer("/app/index.tsx"))
+        for foreign in ["https://other.example/vendor.js",
+                        "http://localhost:8081/index.tsx.bundle?platform=android",
+                        "http://localhost:8081/index.tsx.bundle?platform=ios&revision=0"] {
+            assert post(mut s, stack_of(foreign))?.ends_with(untouched_answer(foreign))
+        }
+        s.close()
+    }
+}
+
+test "live symbolicate takes the map of the bundle that a frame names" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Clock.Live } {
+        let s = start()?
+        s.store.set_bundle("ios", "index.js", "boom()", indexed_map("/app/ios.js"), "1")
+        s.store.set_bundle("android", "index.js", "boom()", indexed_map("/app/android.js"), "1")
+        // React Native writes `index.bundle` for the entry `index.js`, and `//&` for JavaScriptCore.
+        for file in ["http://localhost:8081/index.bundle?platform=ios&revision=1",
+                     "http://localhost:8081/index.bundle//&platform=ios&revision=1"] {
+            assert post(mut s, stack_of(file))?.ends_with(mapped_answer("/app/ios.js"))
+        }
+        let android = stack_of("http://10.0.2.2:8081/index.bundle?platform=android")
+        assert post(mut s, android)?.ends_with(mapped_answer("/app/android.js"))
+        // With more than one map, a frame that names no stored bundle chooses none.
+        let foreign = stack_of("https://other.example/vendor.js")
+        let answer = post(mut s, foreign)?
+        assert answer.ends_with("{\"stack\":[{\"file\":\"https://other.example/vendor.js\",\"lineNumber\":1,\"column\":0}],\"codeFrame\":null}")
+        s.close()
+    }
+}

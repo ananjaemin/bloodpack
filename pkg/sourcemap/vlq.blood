@@ -1,0 +1,158 @@
+/// Source Map v3 `mappings`: lines split by `;`, segments by `,`, and Base64-VLQ fields that are
+/// relative to the ones before. Positions count from zero, columns in UTF-16 units.
+namespace bp_sourcemap
+
+/// One segment with absolute values. It has 1 field, 4 with a source, or 5 with a name too.
+@derive(Copy)
+pub struct Segment {
+    pub gen_col: i64
+    pub has_source: bool
+    pub source: i64 = 0
+    pub orig_line: i64 = 0
+    pub orig_col: i64 = 0
+    pub has_name: bool = false
+    pub name: i64 = 0
+}
+
+const DIGITS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const INT32_MIN: i64 = -2147483648
+
+@derive(Copy)
+priv struct Scan { at: u64 = 0 }
+
+priv fn sextet(c: u8) -> Option<u64> {
+    if c >= 'A' && c <= 'Z' { .Some((c - 'A').to_u64()) }
+    else if c >= 'a' && c <= 'z' { .Some((c - 'a').to_u64() + 26) }
+    else if c >= '0' && c <= '9' { .Some((c - '0').to_u64() + 52) }
+    else if c == '+' { .Some(62) }
+    else if c == '/' { .Some(63) }
+    else { .None }
+}
+
+/// Whether `at` is the end of the text or a `,` or `;`.
+priv fn at_delimiter(text: str, at: u64) -> bool {
+    at >= text.len() || text.byte(at) == ',' || text.byte(at) == ';'
+}
+
+/// One value of 32 bits, sign in the lowest. `.None` on a bad digit, a cut-off value or a 33rd bit.
+priv fn read_vlq(text: str, mut s: Scan) -> Option<i64> {
+    let raw: u64 = 0
+    let shift: u64 = 0
+    while true {
+        if s.at >= text.len() { return .None }
+        let digit = sextet(text.byte(s.at))?
+        s.at += 1
+        if shift > 30 || (shift == 30 && (digit & 31) > 3) { return .None }
+        raw = raw | ((digit & 31) << shift)
+        if (digit & 32) == 0 { break }
+        shift += 5
+    }
+    let size = (raw >> 1).to_i64()
+    if (raw & 1) == 0 { .Some(size) }
+    // "-0" is how the format writes the one negative value without a positive twin.
+    else if size == 0 { .Some(INT32_MIN) }
+    else { .Some(-size) }
+}
+
+/// The lines of `mappings`, each ordered by `gen_col`. `.None` when the text is not valid: a bad
+/// digit, a value over 32 bits, a segment of 2, 3 or more than 5 fields, an empty segment, or a
+/// position below zero.
+pub fn decode_mappings(mappings: str) -> Option<Vec<Vec<Segment>>> {
+    let lines: Vec<Vec<Segment>> = []
+    let line: Vec<Segment> = []
+    let s = Scan {}
+    let col: i64 = 0
+    let source: i64 = 0
+    let orig_line: i64 = 0
+    let orig_col: i64 = 0
+    let name: i64 = 0
+    let last: i64 = 0
+    let sorted = true
+    while true {
+        if s.at < mappings.len() && mappings.byte(s.at) != ';' {
+            col += read_vlq(mappings, mut s)?
+            if col < 0 { return .None }
+            let segment = Segment { gen_col: col, has_source: false }
+            if !at_delimiter(mappings, s.at) {
+                source += read_vlq(mappings, mut s)?
+                orig_line += read_vlq(mappings, mut s)?
+                orig_col += read_vlq(mappings, mut s)?
+                if source < 0 || orig_line < 0 || orig_col < 0 { return .None }
+                segment.has_source = true
+                segment.source = source
+                segment.orig_line = orig_line
+                segment.orig_col = orig_col
+                if !at_delimiter(mappings, s.at) {
+                    name += read_vlq(mappings, mut s)?
+                    if name < 0 || !at_delimiter(mappings, s.at) { return .None }
+                    segment.has_name = true
+                    segment.name = name
+                }
+            }
+            if col < last { sorted = false }
+            last = col
+            line.push(segment)
+            if s.at < mappings.len() && mappings.byte(s.at) == ',' {
+                s.at += 1
+                if at_delimiter(mappings, s.at) { return .None }
+            }
+            continue
+        }
+        // A stable sort, so that of equal columns the last one written stays last.
+        if !sorted { line.sort_by { (a: Segment, b: Segment) -> std.Ordering => a.gen_col.cmp(b.gen_col) } }
+        lines.push(move line)
+        line = []
+        if s.at >= mappings.len() { break }
+        s.at += 1
+        col = 0
+        last = 0
+        sorted = true
+    }
+    .Some(lines)
+}
+
+/// Writes a difference of two 32-bit positions.
+@overflow(wrap)
+priv fn write_vlq(mut out: std.bytes.Bytes, value: i64) {
+    let raw: u64 = if value == INT32_MIN { 1 }
+        else if value < 0 { ((0 - value).to_u64() << 1) | 1 }
+        else { value.to_u64() << 1 }
+    while true {
+        let digit = raw & 31
+        raw = raw >> 5
+        out.push_byte(DIGITS.byte(if raw == 0 { digit } else { digit | 32 }))
+        if raw == 0 { break }
+    }
+}
+
+/// The `mappings` text of `lines`. Positions must fit in 31 bits, as in every source map. A name
+/// without a source is left out.
+@overflow(wrap)
+pub fn encode_mappings(lines: Vec<Vec<Segment>>) -> str {
+    let out = std.bytes.Bytes.new()
+    let source: i64 = 0
+    let orig_line: i64 = 0
+    let orig_col: i64 = 0
+    let name: i64 = 0
+    for i in 0..lines.len() {
+        if i > 0 { out.push_byte(';') }
+        let col: i64 = 0
+        for j in 0..lines[i].len() {
+            let segment = lines[i][j]
+            if j > 0 { out.push_byte(',') }
+            write_vlq(mut out, segment.gen_col - col)
+            col = segment.gen_col
+            if !segment.has_source { continue }
+            write_vlq(mut out, segment.source - source)
+            write_vlq(mut out, segment.orig_line - orig_line)
+            write_vlq(mut out, segment.orig_col - orig_col)
+            source = segment.source
+            orig_line = segment.orig_line
+            orig_col = segment.orig_col
+            if !segment.has_name { continue }
+            write_vlq(mut out, segment.name - name)
+            name = segment.name
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}

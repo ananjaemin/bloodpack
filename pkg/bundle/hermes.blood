@@ -1,0 +1,124 @@
+/// Compiles a bundle to Hermes bytecode with the compiler of the app. Port of Rattlepack's
+/// `bundle/hermes.cjs`.
+namespace bp_bundle
+
+/// The first 8 bytes of every bytecode file, little-endian.
+pub const HERMES_MAGIC: u64 = 0x1f1903c103bc1fc6
+
+/// `compact` leaves out debug information, and `emit_map` asks for a source map. Without a
+/// `cache_dir` every call compiles.
+pub struct HermesOptions {
+    pub project_root: str
+    pub hermesc_path: Option<str> = .None
+    pub compact: bool = false
+    pub emit_map: bool = false
+    pub cache_dir: Option<str> = .None
+}
+
+pub struct HermesOutput {
+    pub bytecode: Vec<u8>
+    pub source_map: Option<str>
+    pub cached: bool
+}
+
+/// The compiler of the app for this system. Another version of Hermes can make bytecode that the
+/// runtime in the app refuses. The packages hold compilers for all systems, so one for another
+/// system is no answer.
+pub fn find_hermesc(project_root: str) -> Option<str> needs { std.sys.Fs } {
+    let program = match std.os.target() {
+        .MacOs => "osx-bin/hermesc",
+        .Windows => "win64-bin/hermesc.exe",
+        _ => "linux64-bin/hermesc",
+    }
+    for package in ["hermes-compiler/hermesc", "react-native/sdks/hermesc"] {
+        let path = std.path.join(project_root, "node_modules/$package/$program")
+        let kind = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind } catch { std.sys.IoError { .. } => continue }
+        if kind is .File { return .Some(path) }
+    }
+    .None
+}
+
+priv fn is_bytecode(data: [u8]) -> bool {
+    data.len() >= 8 && std.bytes.load_u64_le(data, 0) == HERMES_MAGIC
+}
+
+/// One cache entry holds the length of the bytecode, the bytecode and the map, so a map always
+/// belongs to its bytecode.
+priv fn pack(bytecode: [u8], map: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(8 + bytecode.len() + map.len())
+    out.push_u64_le(bytecode.len())
+    out.push_bytes(bytecode)
+    out.push_str(map)
+    out
+}
+
+priv fn unpack(entry: Vec<u8>, with_map: bool) -> Option<HermesOutput> {
+    if entry.len() < 8 { return .None }
+    let size = std.bytes.load_u64_le(entry, 0)
+    if size > entry.len() - 8 { return .None }
+    let bytecode = entry.slice(8, 8 + size)
+    if !is_bytecode(bytecode) { return .None }
+    let source_map: Option<str> = .None
+    if with_map { source_map = .Some((try std.bytes.to_str(entry.view_of()[8 + size..])).ok()?) }
+    .Some(HermesOutput { bytecode, source_map, cached: true })
+}
+
+/// The bytecode of `code`. Fails `NotFound` without a compiler, and `Invalid` when the compiler
+/// refuses the code or writes something else; `path` then begins with the compiler and has what it
+/// printed.
+pub fn compile_hermes(code: str, opts: HermesOptions) -> HermesOutput
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError }
+{
+    let found = if opts.hermesc_path is .Some(path) { Option<str>.Some(path.clone()) } else { find_hermesc(opts.project_root) }
+    let .Some(compiler) = found else {
+        fail std.sys.io(.NotFound, std.path.join(opts.project_root, "node_modules/hermes-compiler"))
+    }
+    let args: Vec<str> = ["-w", "-O", "-emit-binary"]
+    if opts.compact { args.push("-g0") }
+    if opts.emit_map { args.push("-output-source-map") }
+    let .Some(dir) = opts.cache_dir else { return run_hermesc(compiler, args, code, opts.emit_map)? }
+
+    let cache = DiskCache { dir: dir.clone() }
+    let program = std.sys.Fs.read(compiler)?
+    let key: Vec<str> = ["hermes", std.enc.hex_str(std.crypto.sha256(program)), std.enc.hex_str(std.crypto.sha256(code))]
+    for arg in args { key.push(arg.clone()) }
+    if cache.get(key) is .Some(entry) {
+        if unpack(entry, opts.emit_map) is .Some(known) { return known }
+    }
+    let made = run_hermesc(compiler, args, code, opts.emit_map)?
+    // A cache that cannot be written only costs time.
+    let _ = try cache.put(key, pack(made.bytecode, made.source_map ?? ""))
+    made
+}
+
+priv fn run_hermesc(compiler: str, args: Vec<str>, code: str, with_map: bool) -> HermesOutput
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError }
+{
+    let base = std.path.temp_base_of_in(std.path.host_flavor(), "")
+    let dir = std.path.join(base, "bp-hermes-${random_name()?}")
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let input = std.path.join(dir, "app.js")
+    let output = std.path.join(dir, "app.hbc")
+    std.sys.write_text(input, code)?
+    let cmd = std.sys.command(compiler)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.arg(mut cmd, "-out")
+    std.sys.arg(mut cmd, output)
+    std.sys.arg(mut cmd, input)
+    cmd.stdout = .Null
+    let ran = std.sys.Process.run_status(cmd)?
+    if ran.status != std.sys.Exit.Code(0) {
+        fail std.sys.io(.Invalid, "$compiler: ${ran.status}: ${ran.stderr.trim()}")
+    }
+    let bytecode = std.sys.Fs.read(output)?
+    if !is_bytecode(bytecode) { fail std.sys.io(.Invalid, "$compiler: invalid Hermes bytecode header") }
+    let source_map: Option<str> = .None
+    if with_map {
+        source_map = .Some(std.sys.Fs.read_text("$output.map") catch {
+            std.Malformed { .. } => fail std.sys.io(.Invalid, "$compiler: the source map is not UTF-8"),
+            _ => ?,
+        })
+    }
+    HermesOutput { bytecode, source_map, cached: false }
+}

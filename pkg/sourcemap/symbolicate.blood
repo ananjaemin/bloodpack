@@ -1,0 +1,359 @@
+/// React Native's `POST /symbolicate`: it takes the positions of a stack in the bundle and answers
+/// with the positions in the sources, and the code around the first one that is the app's own, or else the first one with a source.
+namespace bp_sourcemap
+
+pub struct StackFrame {
+    pub file: Option<str>
+    pub line_number: Option<u64>
+    pub column: Option<u64>
+    pub method_name: Option<str>
+}
+
+/// `line_number` counts from one and `column` from zero. LogBox folds a frame with `collapse`.
+pub struct SymbolicatedFrame {
+    pub file: Option<str>
+    pub line_number: Option<u64>
+    pub column: Option<u64>
+    pub method_name: Option<str>
+    pub collapse: bool
+}
+
+/// The code around a position. `location_row` counts from one.
+pub struct CodeFrame {
+    pub content: str
+    pub location_row: u64
+    pub location_column: u64
+    pub file_name: str
+}
+
+/// The packages whose frames React Native lists as its own.
+priv fn internal(file: str) -> bool {
+    for package in ["react/", "react-native/", "scheduler/", "@swc/helpers/"] {
+        let at_start = "node_modules/$package"
+        let inside = "/node_modules/$package"
+        if file.starts_with(at_start) || file.contains(inside) { return true }
+    }
+    false
+}
+
+priv fn read_frame(v: std.json.Value) -> StackFrame {
+    StackFrame {
+        file: string_field(v, "file"),
+        line_number: number_field(v, "lineNumber"),
+        column: number_field(v, "column"),
+        method_name: string_field(v, "methodName"),
+    }
+}
+
+/// A frame and the text of the source that it was mapped to.
+priv struct Located {
+    frame: SymbolicatedFrame
+    mapped: bool
+    content: Option<str>
+}
+
+/// The frame as it came, when nothing maps it.
+priv fn unmapped(frame: StackFrame) -> Located {
+    let collapse = if frame.file is .Some(file) { internal(file) } else { false }
+    Located {
+        frame: SymbolicatedFrame {
+            file: frame.file.clone(),
+            line_number: frame.line_number,
+            column: frame.column,
+            method_name: frame.method_name.clone(),
+            collapse,
+        },
+        mapped: false,
+        content: .None,
+    }
+}
+
+/// The bundle that a map belongs to. An empty platform or revision is not compared.
+priv struct Target {
+    entry: str
+    platform: str
+    revision: str
+}
+
+/// `entry` or a URL's path, without the leading `/` and the `.bundle` suffix.
+priv fn entry_name(path: str) -> str {
+    let start: u64 = if path.starts_with("/") { 1 } else { 0 }
+    let end = path.len()
+    if path.ends_with(".bundle") { end -= 7 }
+    if start >= end { return "" }
+    path[start..end].clone()
+}
+
+/// Whether `file` is the URL or the absolute path of `target`'s bundle. The host is not compared,
+/// since a device reaches the server at various addresses.
+priv fn in_bundle(file: str, target: Target) -> bool {
+    let n = file.len()
+    let start: u64 = 0
+    if file.starts_with("http://") { start = 7 }
+    else if file.starts_with("https://") { start = 8 }
+    else if !file.starts_with("/") { return false }
+    if start > 0 {
+        while start < n && file.byte(start) != '/' && file.byte(start) != '?' && file.byte(start) != '#' { start += 1 }
+    }
+    // The path ends at `?`, or at the `//&` that React Native writes for JavaScriptCore.
+    let end = start
+    while end < n && file.byte(end) != '?' && file.byte(end) != '#' {
+        if file.byte(end) == '/' && end + 2 < n && file.byte(end + 1) == '/' && file.byte(end + 2) == '&' { break }
+        end += 1
+    }
+    let path = file[start..end].clone()
+    if !path.ends_with(".bundle") || entry_name(path) != entry_name(target.entry) { return false }
+    if end == n || file.byte(end) == '#' { return true }
+    let from = end + if file.byte(end) == '?' { 1 } else { 3 }
+    let to = from
+    while to < n && file.byte(to) != '#' { to += 1 }
+    let query = file[from..to].clone()
+    let platform_seen = false
+    let revision_seen = false
+    for pair in query.split("&") {
+        // The first value of a parameter counts, and an empty one says nothing.
+        if pair.starts_with("platform=") && !platform_seen {
+            platform_seen = true
+            let value = pair[9..pair.len()].clone()
+            if !value.is_empty() && !target.platform.is_empty() && value != target.platform { return false }
+        }
+        if pair.starts_with("revision=") && !revision_seen {
+            revision_seen = true
+            let value = pair[9..pair.len()].clone()
+            if !value.is_empty() && !target.revision.is_empty() && value != target.revision { return false }
+        }
+    }
+    true
+}
+
+/// `.None` when the map's `mappings` is not valid.
+priv fn locate(sections: Vec<IndexSection>, mut decoded: Map<u64, Vec<Vec<Segment>>>, frame: StackFrame) -> Option<Located> {
+    let .Some(file) = frame.file else { return .Some(unmapped(frame)) }
+    let .Some(line) = frame.line_number else { return .Some(unmapped(frame)) }
+    if line == 0 || file == "native" || file == "[native code]" { return .Some(unmapped(frame)) }
+    let found = find_segment(sections, mut decoded, line - 1, frame.column ?? 0, true)?
+    let .Some(hit) = found else { return .Some(unmapped(frame)) }
+    let .Some(origin) = origin_of(sections[hit.section].map, hit.segment) else { return .Some(unmapped(frame)) }
+    .Some(Located {
+        frame: SymbolicatedFrame {
+            file: .Some(origin.source.clone()),
+            line_number: .Some(origin.line + 1),
+            column: .Some(origin.column),
+            method_name: frame.method_name.clone(),
+            collapse: internal(origin.source),
+        },
+        mapped: true,
+        content: origin.source_content.clone(),
+    })
+}
+
+/// The received frame with its new fields. Fields that this doesn't know stay.
+priv fn frame_json(received: std.json.Value, located: Located) -> str {
+    let changes: Vec<Entry> = []
+    if located.mapped {
+        if located.frame.file is .Some(file) {
+            let out = std.bytes.Bytes.new()
+            std.json.push_str(mut out, file)
+            changes.push(Entry { key: "file", json: std.bytes.Bytes.into_str_lossy(move out) })
+        }
+        if located.frame.line_number is .Some(line) { changes.push(Entry { key: "lineNumber", json: "$line" }) }
+        if located.frame.column is .Some(column) { changes.push(Entry { key: "column", json: "$column" }) }
+    }
+    let collapse = located.frame.collapse
+    changes.push(Entry { key: "collapse", json: "$collapse" })
+    merge_object(received, changes)
+}
+
+/// Where a line's text starts and ends, in bytes.
+@derive(Copy)
+priv struct Span { start: u64, end: u64 }
+
+/// The lines of a source, split where JavaScript splits them.
+priv fn line_spans(source: str) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    let n = source.len()
+    while i < n {
+        let c = source.byte(i)
+        let width: u64 = if c == '\r' && i + 1 < n && source.byte(i + 1) == '\n' { 2 }
+            else if c == '\r' || c == '\n' { 1 }
+            // U+2028 and U+2029.
+            else if c == 0xe2 && i + 2 < n && source.byte(i + 1) == 0x80 && (source.byte(i + 2) == 0xa8 || source.byte(i + 2) == 0xa9) { 3 }
+            else { 0 }
+        if width == 0 {
+            i += 1
+            continue
+        }
+        spans.push(Span { start, end: i })
+        i += width
+        start = i
+    }
+    spans.push(Span { start, end: n })
+    spans
+}
+
+priv fn utf8_width(lead: u8) -> u64 {
+    if lead >= 0xf0 { 4 } else if lead >= 0xe0 { 3 } else if lead >= 0xc0 { 2 } else { 1 }
+}
+
+/// The bytes of a line that stand at UTF-16 units `from..to`.
+priv fn units(source: str, line: Span, from: u64, to: u64) -> Span {
+    let unit: u64 = 0
+    let i = line.start
+    let first = line.end
+    while i < line.end && unit < to {
+        if unit >= from && first == line.end { first = i }
+        let width = utf8_width(source.byte(i))
+        unit += if width == 4 { 2 } else { 1 }
+        i += width
+    }
+    Span { start: std.num.min<u64>(first, i), end: i }
+}
+
+priv fn digits(n: u64) -> u64 {
+    let count: u64 = 1
+    let rest = n / 10
+    while rest > 0 {
+        count += 1
+        rest = rest / 10
+    }
+    count
+}
+
+priv fn push_spaces(mut out: str, count: u64) {
+    for _ in 0..count { out.push(" ") }
+}
+
+/// The lines around a position, drawn as Babel does, which LogBox reads. `line` counts from one,
+/// `column` from zero. Empty when the source has no such line.
+priv fn code_frame(source: str, line: u64, column: u64) -> str {
+    let spans = line_spans(source)
+    let content: str = ""
+    if line == 0 || line > spans.len() { return content }
+    let first = if line > 3 { line - 2 } else { 1 }
+    let last = std.num.min<u64>(spans.len(), line + 3)
+    let width = digits(last)
+    // Published packages can be one long line.
+    let from = if column > 160 { column - 80 } else { 0 }
+    for n in first..=last {
+        let span = spans[n - 1]
+        let cut = units(source, span, from, from + 240)
+        let row: str = if n == line { "> " } else { "  " }
+        push_spaces(mut row, width - digits(n))
+        row.push_u64(n)
+        row.push(" | ")
+        row.push(source[cut.start..cut.end])
+        let end = row.len()
+        while end > 0 && (row.byte(end - 1) == ' ' || row.byte(end - 1) == '\t' || row.byte(end - 1) == 11 || row.byte(end - 1) == 12) {
+            end -= 1
+        }
+        if n > first { content.push("\n") }
+        content.push(row[0..end])
+        if n != line { continue }
+        content.push("\n")
+        push_spaces(mut content, width + 2)
+        content.push(" | ")
+        // A space for each unit before the column, and a tab for a tab, so that the caret lines up.
+        // The column counts units, so it can fall inside a surrogate pair.
+        let unit: u64 = 0
+        let i = span.start
+        while i < span.end && unit < column {
+            let c = source.byte(i)
+            let bytes = utf8_width(c)
+            let width: u64 = if bytes == 4 { 2 } else { 1 }
+            for _ in 0..width {
+                if unit >= from && unit < column { content.push(if c == '\t' { "\t" } else { " " }) }
+                unit += 1
+            }
+            i += bytes
+        }
+        // Past the end of the line.
+        let reached = std.num.max<u64>(unit, from)
+        if column > reached { push_spaces(mut content, column - reached) }
+        content.push("^")
+    }
+    content
+}
+
+priv fn code_frame_json(found: Option<CodeFrame>) -> str {
+    let .Some(frame) = found else { return "null" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"content\":")
+    std.json.push_str(mut out, frame.content)
+    out.push_str(",\"location\":{\"row\":")
+    out.push_u64(frame.location_row)
+    out.push_str(",\"column\":")
+    out.push_u64(frame.location_column)
+    out.push_str("},\"fileName\":")
+    std.json.push_str(mut out, frame.file_name)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Answers a `{"stack":[...]}` body with `{"stack":[...],"codeFrame":...}`, using a flat or indexed
+/// map of the bundle. Every frame with a position is taken to be in that bundle.
+/// `.None` when the body or the map is not valid.
+pub fn symbolicate_json(stack_body_json: str, bundle_map_json: str) -> Option<str> {
+    respond(stack_body_json, bundle_map_json, .None)
+}
+
+/// `symbolicate_json` that maps only the frames of the given bundle and leaves the others as they
+/// came. Empty when the body or the map is not valid.
+pub fn symbolicate_for_bundle(map_json: str, expected_entry: str, expected_platform: str, expected_revision: str,
+                              body_json: str) -> str {
+    let target = Target {
+        entry: expected_entry.clone(),
+        platform: expected_platform.clone(),
+        revision: expected_revision.clone(),
+    }
+    respond(body_json, map_json, .Some(target)) ?? ""
+}
+
+priv fn respond(stack_body_json: str, bundle_map_json: str, target: Option<Target>) -> Option<str> {
+    let body = parse_json(stack_body_json)?
+    let stack = std.json.Value.get_view(body, "stack")?
+    let .List { items } = stack else { return .None }
+    let sections = read_sections(bundle_map_json)?
+    let decoded: Map<u64, Vec<Vec<Segment>>> = Map.new()
+    let out: str = "{\"stack\":["
+    // The first frame of the app's own code with a source, else the first collapsed one.
+    let top: Option<Located> = .None
+    let folded: Option<Located> = .None
+    for i in 0..items.len() {
+        if !std.json.Value.is_object(items[i]) { return .None }
+        let frame = read_frame(items[i])
+        let foreign = if target is .Some(bundle) {
+            if frame.file is .Some(file) { !in_bundle(file, bundle) } else { true }
+        } else { false }
+        let located = if foreign { unmapped(frame) } else { locate(sections, mut decoded, frame)? }
+        if i > 0 { out.push(",") }
+        out.push(frame_json(items[i], located))
+        if !located.mapped || located.content is .None { continue }
+        if located.frame.collapse {
+            if folded is .None { folded = .Some(located) }
+        } else if top is .None {
+            top = .Some(located)
+        }
+    }
+    if top is .None { top = folded }
+    let drawn: Option<CodeFrame> = .None
+    if top is .Some(located) {
+        if located.content is .Some(source) {
+            if located.frame.file is .Some(file) {
+                let row = located.frame.line_number ?? 0
+                let column = located.frame.column ?? 0
+                drawn = .Some(CodeFrame {
+                    content: code_frame(source, row, column),
+                    location_row: row,
+                    location_column: column,
+                    file_name: file.clone(),
+                })
+            }
+        }
+    }
+    out.push("],\"codeFrame\":")
+    out.push(code_frame_json(drawn))
+    out.push("}")
+    .Some(out)
+}

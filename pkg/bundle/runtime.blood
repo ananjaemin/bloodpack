@@ -1,0 +1,190 @@
+/// The JavaScript that a bundle starts with. Port of Rattlepack's `standalone/runtime.cjs`.
+namespace bp_bundle
+
+/// The module registry. `installHot` is `null` in production.
+///
+/// `__d` registers a module, and `__r` runs it once. `__s` is `__r` under a name that Worklets does
+/// not replace: it starts its runtimes with a `__r` that does nothing, to skip the app.
+///
+/// `start` publishes the partial exports before the factory runs, for circular dependencies. As in
+/// Metro, an error that leaves the outermost module goes to `ErrorUtils`, where React Native and
+/// crash reporters listen, and the bundle goes on. `attempt` leaves the error to the caller.
+priv const BOOT: str = r#"function boot(g, installHot) {
+  g.global = g;
+  g.__DEV__ = !!installHot;
+  g.__METRO_GLOBAL_PREFIX__ = '';
+  g.__BUNDLE_START_TIME__ = typeof g.nativePerformanceNow === 'function'
+    ? g.nativePerformanceNow() : Date.now();
+  if (!g.process) g.process = {};
+  if (!g.process.env) g.process.env = {};
+  g.process.env.NODE_ENV = installHot ? 'development' : 'production';
+
+  const records = new Map();
+  g.__d = (factory, id, deps, name) => {
+    if (records.has(id)) throw Error('Duplicate module ' + id);
+    records.set(id, {factory, id, deps, name, instance:null});
+  };
+  let loading = false;
+  function load(id) {
+    const record = records.get(id);
+    if (record && record.instance) return record.instance.exports;
+    if (loading || !g.ErrorUtils) return start(id);
+    loading = true;
+    try { return start(id); }
+    catch (error) {
+      if (error && error.missing===id) throw error;
+      g.ErrorUtils.reportFatalError(error);
+    }
+    finally { loading = false; }
+  }
+  function attempt(id) {
+    const outer = loading;
+    loading = true;
+    try { return start(id); } finally { loading = outer; }
+  }
+  function start(id) {
+    const record = records.get(id);
+    if (!record) throw Error('Unknown module ' + id);
+    if (record.instance) return record.instance.exports;
+    if (record.failed) throw record.failed.error;
+    const mod = record.instance = {id, exports:{}};
+    try {
+      if (hot) hot(record, mod);
+      else {
+        execute(record, mod);
+        record.factory = record.deps = null;
+      }
+      return mod.exports;
+    } catch (error) {
+      record.instance = null;
+      record.failed = {error};
+      throw error;
+    }
+  }
+  function execute(record, mod) {
+    const factory = record.factory;
+    factory(g, load, getDefault, getNamespace, mod, mod.exports, record.deps);
+  }
+  function getDefault(id) {
+    const value = load(id);
+    return value && value.__esModule ? value.default : value;
+  }
+  function getNamespace(id) {
+    const value = load(id);
+    return value && value.__esModule ? value : Object.assign({}, value, {default:value});
+  }
+  g.__r = load;
+  g.__s = load;
+  const hot = installHot && installHot(g, records, attempt, execute);
+}"#
+
+/// What `boot` installs in development.
+///
+/// Only a module whose exports are all components is a boundary by itself. `boundary` does not call
+/// the lazy getters of CommonJS modules, such as those of React Native. `__accept` checks every live
+/// path before it calls a `dispose` callback, and answers `false`, for a reload, for cycles, modules
+/// that failed and entry points without a boundary. It also does so when a module that called
+/// `accept` no longer does: its importers did not run again, so they still hold the old exports.
+priv const DEVELOPMENT: str = r#"function development(g, records, load, execute) {
+  g.__r.getModules = () => records;
+  g.$RefreshReg$ = () => {};
+  g.$RefreshSig$ = () => type => type;
+  let scheduled = false;
+
+  function boundary(refresh, value, label) {
+    if (!refresh || !value) return null;
+    if (refresh.isLikelyComponentType(value)) {
+      refresh.register(value, label);
+      return 'component';
+    }
+    if (typeof value !== 'object') return null;
+    const keys = Object.keys(value).filter(k => k !== '__esModule').sort();
+    if (!keys.length) return null;
+    for (const key of keys) {
+      if (!value.__esModule && Object.getOwnPropertyDescriptor(value,key).get) return null;
+      if (!refresh.isLikelyComponentType(value[key])) return null;
+    }
+    for (const key of keys) refresh.register(value[key],label + ':' + key);
+    return JSON.stringify(keys);
+  }
+
+  g.__accept = (id, factory, deps, inverse) => {
+    const changed = records.get(id);
+    if (!changed) return false;
+    const active = new Set(), plan = new Set();
+    function visit(key) {
+      const record = records.get(key);
+      if (!record || record.failed || active.has(key)) return false;
+      if (!record.instance || plan.has(record)) return true;
+      active.add(key);
+      plan.add(record);
+      if (!record.accept && !record.signature) {
+        const parents = inverse[key];
+        if (!parents || !parents.length || !parents.every(visit)) return false;
+      }
+      active.delete(key);
+      return true;
+    }
+    if (!visit(id)) return false;
+    const before = new Map();
+    for (const record of plan) {
+      before.set(record,{wasAccepted:!!record.accept,signature:record.signature});
+      const data = {};
+      if (record.dispose) record.dispose(data);
+      record.data = data;
+      record.instance = null;
+    }
+    changed.factory = factory;
+    changed.deps = deps;
+    for (const record of plan) {
+      load(record.id);
+      const {wasAccepted, signature} = before.get(record);
+      if (signature && signature !== record.signature) return false;
+      // Without a signature from before, the importers hold exports that Refresh cannot replace.
+      if (wasAccepted && !record.accept && !signature) return false;
+      if (record.accept) record.accept();
+    }
+    const refresh = g.__ReactRefresh;
+    if (refresh && plan.size && !scheduled) {
+      scheduled = true;
+      g.setTimeout(() => {
+        scheduled = false;
+        refresh.performReactRefresh();
+      },0);
+    }
+    return true;
+  };
+
+  return (record, mod) => {
+    const refresh = g.__ReactRefresh;
+    const reg = g.$RefreshReg$, sig = g.$RefreshSig$;
+    const label = 'rp:' + record.id;
+    record.accept = record.dispose = record.signature = null;
+    mod.hot = {
+      data:record.data,
+      accept(callback) { record.accept = callback || (()=>{}); },
+      dispose(callback) { record.dispose = callback; },
+    };
+    if (refresh) {
+      g.$RefreshReg$ = (type,name) => refresh.register(type,label + '/' + name);
+      g.$RefreshSig$ = refresh.createSignatureFunctionForTransform;
+    }
+    try {
+      execute(record, mod);
+      record.signature = boundary(refresh,mod.exports,label);
+    } finally {
+      g.$RefreshReg$ = reg;
+      g.$RefreshSig$ = sig;
+    }
+  };
+}"#
+
+/// The runtime as whole lines. A production prelude has no hot code.
+pub fn metro_prelude(dev: bool) -> str {
+    let out: str = ";("
+    out.push(BOOT)
+    out.push(")(globalThis,")
+    out.push(if dev { DEVELOPMENT } else { "null" })
+    out.push(");\n")
+    out
+}

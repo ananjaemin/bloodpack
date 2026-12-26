@@ -21,6 +21,8 @@ priv struct Patch {
 }
 
 priv struct RouteState {
+    entry: str = ""
+    platform: str = ""
     code: str = ""
     map: str = ""
     has_bundle: bool = false
@@ -60,10 +62,10 @@ pub struct BundleStore {
     priv scripts: Map<str, HotFile>
 }
 
-priv fn take_state(mut store: BundleStore, key: str) -> RouteState {
-    match store.routes.remove(key) {
+priv fn take_state(mut store: BundleStore, platform: str, entry: str) -> RouteState {
+    match store.routes.remove(route_key(platform, entry)) {
         .Some(state) => state,
-        .None => RouteState {},
+        .None => RouteState { entry: entry.clone(), platform: platform.clone() },
     }
 }
 
@@ -71,7 +73,7 @@ priv fn take_state(mut store: BundleStore, key: str) -> RouteState {
 pub fn BundleStore.set_bundle(mut b: BundleStore, platform: str, entry: str, move code: str,
                               move map: str, revision: str) {
     let key = route_key(platform, entry)
-    let state = take_state(mut b, key)
+    let state = take_state(mut b, platform, entry)
     let same = state.revision is .Some(current) && current == revision
     if !same { state.patch = .None }
     state.code = code
@@ -304,8 +306,70 @@ priv fn read_asset(root: str, rel_path: str) -> Option<std.bytes.Bytes> needs { 
     }
 }
 
-/// Answers a posted stack with the same frames. Mapping them to sources is not done here.
-priv fn symbolicate(body: [u8]) -> Option<str> {
+/// The path and the query of a frame's `file` when it is a URL or an absolute path. The query
+/// starts at `?`, or at the `//&` that React Native writes for JavaScriptCore.
+priv fn frame_target(file: str) -> Option<(str, str)> {
+    let n = file.len()
+    let start: u64 = 0
+    if file.starts_with("http://") { start = 7 }
+    else if file.starts_with("https://") { start = 8 }
+    else if !file.starts_with("/") { return .None }
+    if start > 0 {
+        while start < n && file.byte(start) != '/' && file.byte(start) != '?' && file.byte(start) != '#' { start += 1 }
+    }
+    let end = start
+    while end < n && file.byte(end) != '?' && file.byte(end) != '#' {
+        if file.byte(end) == '/' && end + 2 < n && file.byte(end + 1) == '/' && file.byte(end + 2) == '&' { break }
+        end += 1
+    }
+    let from = if end == n { n } else if file.byte(end) == '/' { end + 3 } else { end + 1 }
+    let to = from
+    while to < n && file.byte(to) != '#' { to += 1 }
+    .Some((file[start..end].clone(), file[from..to].clone()))
+}
+
+/// `.None` when the map is not valid.
+priv fn mapped_stack(state: RouteState, entry: str, body: str) -> Option<str> {
+    let revision = state.bundle_revision.clone() ?? ""
+    let answer = bp_sourcemap.symbolicate_for_bundle(state.map, entry, state.platform, revision, body)
+    if answer.is_empty() { .None } else { .Some(answer) }
+}
+
+/// Maps the stack with the source map of the first stored bundle that a frame names, as `GET` would
+/// resolve its URL. When no frame names one and only one map is stored, that map is used, which
+/// still leaves the frames of other bundles as they came. `.None` when no map applies.
+priv fn map_stack(frames: [u8], body: str, store: BundleStore, main_entry: Option<str>) -> Option<str>
+    fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(frames)
+    while cursor.next_elem()? is .Some(element) {
+        let frame = std.json.Value.parse_bytes(element.raw()?)?
+        let .Some(field) = std.json.Value.get_view(frame, "file") else { continue }
+        let .Some(file) = std.json.Value.as_str(field) else { continue }
+        let .Some((path, query)) = frame_target(file) else { continue }
+        let route = bundle_route(path, query, main_entry)
+        let .Some(.Bundle { key, .. }) = route else { continue }
+        let found = store.routes.get_view(key)
+        if found is .Some(state) && state.has_bundle && !state.map.is_empty() {
+            // The URL may name `index` where the stored entry is `index.js`.
+            return mapped_stack(state, path, body)
+        }
+    }
+    let only: str = ""
+    let mapped: u64 = 0
+    for key in store.routes.keys_view() {
+        if store.routes.get_view(key) is .Some(state) && state.has_bundle && !state.map.is_empty() {
+            only = key.clone()
+            mapped += 1
+        }
+    }
+    if mapped != 1 { return .None }
+    let .Some(state) = store.routes.get_view(only) else { return .None }
+    mapped_stack(state, state.entry, body)
+}
+
+/// Answers a posted stack with its positions in the sources. Without a source map for it, the frames
+/// come back as they were. `.None` when the body is not a stack.
+priv fn symbolicate(body: [u8], store: BundleStore, main_entry: Option<str>) -> Option<str> {
     try {
         let whole = std.json.Cursor.new(body)
         whole.skip_value()?
@@ -319,6 +383,7 @@ priv fn symbolicate(body: [u8]) -> Option<str> {
         while frames.next_elem()? is .Some(frame) {
             if !(frame.kind()? is .Object) { return .None }
         }
+        if map_stack(raw, std.bytes.to_str(body)?, store, main_entry)? is .Some(answer) { return .Some(answer) }
         let text = std.bytes.to_str(raw)?
         .Some("{\"stack\":$text,\"codeFrame\":null}")
     } catch {
@@ -335,16 +400,16 @@ priv fn answer_stack(mut c: Conn, now: u64, answer: Option<str>) {
 }
 
 /// Moves what arrived of a chunked body out of the inbox, and answers once it is whole.
-priv fn on_body(mut c: Conn, now: u64, max: u64) {
+priv fn on_body(mut c: Conn, now: u64, config: ServerConfig, store: BundleStore) {
     let .Some(taken) = c.chunks.take() else { return }
     let chunks = taken
     let used: u64 = 0
-    let status = chunks.feed(c.inbox.view_of(), max, mut used)
+    let status = chunks.feed(c.inbox.view_of(), config.max_symbolicate_bytes, mut used)
     c.inbox.consume(used)
     match status {
         .More => { c.chunks = .Some(chunks) },
         .Done => {
-            let answer = symbolicate(chunks.body.view_of())
+            let answer = symbolicate(chunks.body.view_of(), store, config.main_entry)
             answer_stack(mut c, now, answer)
         },
         .Malformed => refuse(mut c, now, "400 Bad Request", "Bad request"),
@@ -580,7 +645,7 @@ priv fn on_request(mut c: Conn, now: u64, config: ServerConfig, port: u16, root:
             }
             let from = at + 4
             if have - from < size { return }
-            let answer = symbolicate(c.inbox.view_range(from, from + size))
+            let answer = symbolicate(c.inbox.view_range(from, from + size), store, config.main_entry)
             answer_stack(mut c, now, answer)
         },
         .MessageWs | .HotWs { .. } => {
@@ -661,7 +726,7 @@ priv fn on_conn(mut s: HmrServer, fd: i32, readable: bool, failed: bool, now: u6
     }
     if alive {
         if c.kind == .Http { on_request(mut c, now, s.config, s.port, s.root, s.store) }
-        if c.kind == .Body { on_body(mut c, now, s.config.max_symbolicate_bytes) }
+        if c.kind == .Body { on_body(mut c, now, s.config, s.store) }
         if is_hot(c.kind) || c.kind == .Message {
             on_frames(mut c, now)
         }
@@ -803,7 +868,7 @@ pub fn HmrServer.publish_update(mut s: HmrServer, platform: str, entry: str, bas
                                 deleted_json: str, inverse_json: str = "") -> u64
     needs { std.sys.Net, std.sys.Poll } {
     let key = route_key(platform, entry)
-    let state = take_state(mut s.store, key)
+    let state = take_state(mut s.store, platform, entry)
     let applies = state.revision is .Some(current) && (current == base_revision || current == revision)
     state.revision = .Some(revision.clone())
     state.error = .None
@@ -838,7 +903,7 @@ pub fn HmrServer.publish_error(mut s: HmrServer, platform: str, entry: str, err_
                                message: str) -> u64
     needs { std.sys.Net, std.sys.Poll } {
     let key = route_key(platform, entry)
-    let state = take_state(mut s.store, key)
+    let state = take_state(mut s.store, platform, entry)
     let text = error_json(err_type, message)
     let kind = quoted(err_type)
     let detail = quoted(message)
@@ -856,7 +921,7 @@ pub fn HmrServer.publish_error(mut s: HmrServer, platform: str, entry: str, err_
 pub fn HmrServer.clear_error(mut s: HmrServer, platform: str, entry: str) -> u64
     needs { std.sys.Net, std.sys.Poll } {
     let key = route_key(platform, entry)
-    let state = take_state(mut s.store, key)
+    let state = take_state(mut s.store, platform, entry)
     state.error = .None
     state.error_body = ""
     s.store.routes.insert(key.clone(), move state)

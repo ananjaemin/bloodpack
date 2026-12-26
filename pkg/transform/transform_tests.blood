@@ -1,0 +1,222 @@
+namespace bp_transform
+
+priv fn run_case(s:str,o:TransformOptions) -> TransformOutput {
+    try { transform(s,o)? } catch {
+        TransformError { .. } => TransformOutput {code:"",is_esm:false,uses_jsx:false,orig_lines:[],synthetic_deps:[]}
+    }
+}
+priv fn js(s:str) -> str { run_case(s,TransformOptions {filename:"x.tsx"}).code }
+test "TS and Flow types preserve lines" {
+    let r = run_case("import type {A} from 'a';\nexport opaque type ID = string;\ninterface P {x:number}\nconst x: ID = 'a' as ID;",TransformOptions {filename:"x.js"})
+    assert r.orig_lines.len() == 4
+    assert !r.code.contains("ID") && r.code.contains("'a'")
+    assert r.code.split("\n").len() == 4
+}
+test "generic arrows and classes" {
+    let s = js("class A<T> { private readonly x!: T; f<U>(v?: U): U {return v!;} } const id = <T,>(x:T):T=>x; id<string>('a');")
+    assert s.contains("class A") && !s.contains("readonly") && !s.contains(":") && !s.contains("<") && !s.contains("!")
+}
+test "literals and comparisons" {
+    let s = r#"const t = `x: T ${v}`; /* x: T */ const r=/a:b/; const x={a: v}; a < b && !c && c !== d;"#
+    assert js(s) == s
+}
+test "classic JSX" {
+    let s = js("<><Animated.View disabled {...p} label='A &amp; B'>Hello {name}{/*skip*/}{ok && <B/>}</Animated.View></>")
+    assert s.contains("React.Fragment") && s.contains("Animated.View") && s.contains("...p") && s.contains("React.createElement(B") && s.contains("A & B")
+}
+test "automatic JSX" {
+    let r = run_case("const v = <><a/> <B/></>",TransformOptions {filename:"x.jsx",jsx:.Automatic,dev:false})
+    assert r.uses_jsx && r.code.contains("_jsxs(_Fragment") && r.code.contains("react/jsx-runtime")
+}
+test "enum" {
+    let s = js("export enum X {A,B=2,C='hi'}")
+    assert s.contains("var X;") && s.contains("exports, 'X'") && s.contains("'hi'")
+}
+test "metro dependencies" {
+    let r = run_case("import d,{type T,a as b} from 'm';import * as n from 'm';export {b};export * from 'm';require('m')",TransformOptions {filename:"x.ts",dep_map:[("m",7)]})
+    assert r.is_esm && r.code.contains(".a;") && r.code.contains("Object.assign({default:") && r.code.contains("REQUIRE(_dependencyMap[7])") && r.code.contains("exports, 'b'") && !r.code.contains(".T;")
+}
+test "JSON" {
+    let o = TransformOptions {filename:"x.json"}
+    assert run_case("[1,true]",o).code == "module.exports = [1,true];"
+    for s in ["","{","[1,]","01","false true"] { assert run_case(s,o).code.is_empty() }
+}
+test "platform" {
+    assert js("Platform.OS === 'ios' && Platform.OS !== 'android' && __DEV__") == "true && true && true"
+    let s = "function f(Platform,__DEV__){return Platform.OS === 'ios' && __DEV__}"
+    assert js(s) == s
+}
+test "malformed and deep inputs" {
+    assert js("const a = (").is_empty()
+    let s = ""
+    for _ in 0..300 { s.push("<A>") }
+    for _ in 0..300 { s.push("</A>") }
+    assert js(s).is_empty()
+}
+test "export getters preserve trailing comments and retain zero-based lines" {
+    let r = run_case("export const a:number = 1, b:number = 2; // end\n",TransformOptions {filename:"m.ts"})
+    assert r.code.contains("return b;") && r.code.contains("= 2; // end") && !r.code.contains(":number")
+    assert r.orig_lines[0] == 0 && r.orig_lines[1] == 1 && r.code.split("\n").len() == 2
+}
+test "semicolons optional for aliases and type imports" {
+    let s = js("import typeof A from 'a'\ntype B = A\nrun()")
+    assert s.contains("run()") && !s.contains("'a'")
+}
+test "reject mismatches" {
+    for s in ["([)]","const v = <A></B>","const x = 'oops","/*"] { assert js(s).is_empty() }
+}
+test "standalone helpers and reexports" {
+    let s = js("import d,* as ns from 'a';import 'b';export {d,ns as other};export {a as x} from 'm';")
+    assert s.contains("Object.assign({default:") && s.contains("require('a')") && s.contains(".default :") && s.contains("require('b')") && s.contains("exports, 'other'") && s.contains("exports, 'x'")
+}
+test "multiline JSX and protected text" {
+    let s = "const v = <A\n title=\n'__DEV__'>\n  x: Foo\n  y\n  <B/>\n</A>;"
+    let r = js(s)
+    assert r.contains("__DEV__") && r.contains("x: Foo y")
+    assert r.split("\n").len() == s.split("\n").len()
+}
+test "bounded speculative parsing" {
+    let s = ""
+    for _ in 0..200 { s.push("<A>{") }
+    assert js(s).is_empty()
+    assert js("const s = `unterminated").is_empty()
+}
+test "disabled platform and shadowed require" {
+    let s = "const require = f; require('x'); __DEV__; Platform.OS === 'ios';"
+    assert run_case(s,TransformOptions {filename:"m.js",dep_map:[("x",1)],fold_platform:false}).code == s
+}
+
+test "TS extensions never speculate on generic arrows" {
+    let s = ""
+    for i in 0..25 { s.push("export const f$i = <T>(x: T) => x;\n") }
+    s.push("const close = '</T>';")
+    for ext in ["ts","mts","cts","d.ts"] {
+        let r = run_case(s,TransformOptions {filename:"input.$ext"})
+        assert !r.uses_jsx && r.code.contains("f24") && r.code.contains("'</T>'") && !r.code.contains("<T>")
+    }
+    for ext in ["tsx","jsx","js","mjs","cjs"] {
+        assert run_case("<A/>",TransformOptions {filename:"input.$ext"}).uses_jsx
+    }
+}
+test "patterns class heritage and constructor fields" {
+    let s = js("const {a}: Props = props; const [b,c]: T = x; let {d=1}: {d?: number} = obj;")
+    assert s.contains("{a}") && s.contains("[b,c]") && s.contains("{d=1}") && !s.contains(":")
+    let c = js("abstract class A extends React.Component<Props, State> implements B,C { abstract method(): void; declare field:T; override f(){} constructor(private readonly x:number, public y?:string){super();go()} }")
+    assert c.contains("extends React.Component") && !c.contains("Props") && !c.contains("implements") && !c.contains("method") && !c.contains("field") && !c.contains("override")
+    assert c.contains("super();this.x = x;this.y = y;go()")
+    assert js("class C { constructor(protected x:T){use(x)} }").contains("{this.x = x;use(x)")
+    assert !js("function f(this: Window,x:number){return x}").contains("this")
+}
+test "postfix assertions preserve unary not and conditional colons" {
+    for s in ["if (ready) !done && run();","while(ok) !done;","for(;;) !done;","with(o) !done;","x = 1\n!(y) && z()","c ? f() : x => x","c ? d ? f() : g() : y => y","x !== y","a>!c"] {
+        assert js(s) == s
+    }
+    assert js("y!!;f()!;a[0]!;").trim() == "y  ;f() ;a[0] ;"
+}
+test "type predicates overloads and Flow checks" {
+    let s = js("function f(x:unknown): x is string {return !!x} const g=(x): x is Item => !!x; function a(x): asserts x {} function b(x): asserts x is Foo {} function check(x:mixed): boolean %checks {return !!x;}")
+    assert s.contains("=> !!x") && !s.contains(" is ") && !s.contains("asserts") && !s.contains("%checks")
+    assert js("function a(x:T):T\nfunction a(x:any){return x}").trim().starts_with("function a(x ")
+    let c = js("function foo(x:string):string; function foo(x:any){return x} class C { foo?():void; [key:string]:any; bar(x:T):T; bar(x){return x;} }")
+    assert c.contains("class C") && c.contains("bar(x)") && !c.contains(":") && !c.contains("key") && !c.contains("?")
+}
+test "recursive types and ASI" {
+    for t in ["new () => T","<T>(x: T) => T","import('./x').Foo","typeof import('y')","unique symbol",r#"`a${T}`"#,"A extends B ? C : D","X & Y | Z[K]","[T,U]","{[K in keyof T]: T[K]}"] {
+        let s = js("let value: $t;")
+        assert s.starts_with("let value") && s.ends_with(";") && s.replace(" ","") == "letvalue;"
+    }
+    assert js("let x: Foo\n[1,2].forEach(f)").contains("\n[1,2].forEach(f)")
+    let s = js("const as = 1; const x = as satisfies X as const;")
+    assert js("const value = {} satisfies X as const;").replace(" ","") == "constvalue={};"
+    assert s.contains("const as = 1; const x = as") && !s.contains("satisfies") && !s.contains("as const")
+}
+test "namespace and assignment exports" {
+    assert js("export = foo;").contains("module.exports = foo;")
+    let s = js("namespace N {export type T=string;} namespace M {export const x=3;}")
+    assert !s.contains("namespace") && !s.contains("var N") && s.contains("var M") && s.contains("return x;")
+}
+test "enum references and source origins" {
+    let r = run_case("export const enum B {\n P=2,\n Q=P * 2\n}",TransformOptions {filename:"x.ts"})
+    assert r.code.contains("exports, 'B'") && r.code.split("\n")[2].contains("B.P * 2")
+    assert r.orig_lines.len() == 4 && r.orig_lines[2] == 2
+}
+test "shadow ranges stop at block function and catch boundaries" {
+    let o = TransformOptions {filename:"x.js",dep_map:[("./x",2)]}
+    let s = run_case("if(require('./x').flag){} if(__DEV__){} if(Platform.OS === 'ios'){} const o={require:1}; foo(require);",o).code
+    assert s.contains("_dependencyMap[2]") && s.contains("if(true)") && !s.contains("Platform") && s.contains("require:1")
+    for prefix in ["function f(require){require('local')}","try{}catch(require){require('local')}","{const require=f;require('local')}","const f=(require)=>require('local');","function f(){if(x){var require=f;}require('local')}"] {
+        let code = run_case("$prefix require('./x');",o).code
+        assert code.contains("require('local')") && code.contains("_dependencyMap[2]")
+    }
+}
+test "mapped runtime dependencies are mandatory" {
+    let o = TransformOptions {filename:"x.jsx",jsx:.Automatic,dep_map:[("other",1)]}
+    for s in ["<A/>","import d from './x';","require('./x')","import('./x')","export * from './x'"] {
+        assert run_case(s,o).code.is_empty()
+    }
+    for dev in [true,false] {
+        let name = if dev { "react/jsx-dev-runtime" } else { "react/jsx-runtime" }
+        let r = run_case("<A/>",TransformOptions {filename:"x.jsx",jsx:.Automatic,dev,dep_map:[(name.clone(),4)]})
+        assert r.synthetic_deps.len() == 1 && r.synthetic_deps[0] == name && r.code.contains("_dependencyMap[4]") && !r.code.contains("require(")
+    }
+}
+test "static dynamic imports and templates" {
+    let s = run_case("import('./b'); require(`./y`);",TransformOptions {filename:"x.ts",dep_map:[("./b",1),("./y",3)]}).code
+    assert s.contains("Promise.resolve().then") && s.contains("_dependencyMap[1]") && s.contains("_dependencyMap[3]")
+    assert js("import('./b')").contains("return require('./b')")
+}
+test "export patterns generators and type only defaults" {
+    let s = js("export const {a,b:other}=o; export const [c,d]=arr; export function* g(){} export default interface P {} export default type T=string;")
+    for id in ["a","other","c","d","g"] { assert s.contains("return $id;") }
+    assert !s.contains("interface") && !s.contains("type T") && !s.contains("exports.default")
+}
+test "reexports are lazy and imports support attributes and assignment" {
+    let s = js("export * from 'm';")
+    assert s.contains("Object.keys(") && s.contains("hasOwnProperty.call") && s.contains("get:function()") && !s.contains("Object.entries")
+    let c = js("import x = require('x'); import d from 'd' with {type:'json'}; import e from 'e' assert {type:'json'}; use(x,d,e);")
+    assert c.contains("const x = require('x')") && c.contains("require('d')") && c.contains("require('e')") && !c.contains("json")
+}
+test "hoisted live imports and local shadows" {
+    let r = run_case("inc(); const obj={count}; function f(count){return count}\nimport {count,inc} from 'm';",TransformOptions {filename:"x.js"})
+    assert r.code.starts_with("'use strict';") && r.code.split("\n")[0].contains("require('m')") && r.orig_lines[0] == 1 && r.orig_lines[1] == 0
+    assert r.code.contains(".inc)()") && r.code.contains("count: _imp") && r.code.contains("f(count){return count}")
+    let s = js("export let count=0; export var v=1; export function inc(){count++}")
+    assert s.contains("return count;") && s.contains("return v;") && s.contains("return inc;")
+}
+test "JSX comments entities generics and element attributes" {
+    let s = js("<List<Item> data={xs} /* c */ icon=<B /> // ok\n enabled>&nbsp;&amp;&lt;&gt;&quot;&apos;&copy;&#39;&#x41;&#128512;</List>")
+    assert s.contains("React.createElement(List") && s.contains("React.createElement(B") && s.contains("©'A😀") && s.contains(" &<>") && !s.contains("Item")
+}
+test "JS separators JSX origins BOM and shebang" {
+    let o = TransformOptions {filename:"x.tsx"}
+    let r = run_case("const el=<A\n value={\n boom()\n }\n />;",o)
+    assert r.orig_lines.len() == 5 && r.orig_lines[2] == 2 && r.code.split("\n")[2].contains("boom()")
+    let m = run_case("a();\r\nb();\rc(); d(); e();",o)
+    assert m.orig_lines.len() == 5 && m.orig_lines[4] == 4
+    assert run_case("﻿[1]",TransformOptions {filename:"x.json"}).code == "module.exports = [1];"
+    let s = js("#!/usr/bin/env node\n'use strict'; import 'm';")
+    assert s.starts_with("'use strict';") && !s.contains("#!")
+}
+test "Platform folding respects operator precedence" {
+    assert js("x + Platform.OS === 'ios'") == "x + \"ios\" === 'ios'"
+    assert js("typeof Platform.OS === 'string'") == "typeof \"ios\" === 'string'"
+}
+
+test "template interpolation distinguishes object shorthand" {
+    let s = js(r#"import { x } from './x'; const s = `v ${x} and ${x + 1} and ${ { x }.x }`;"#)
+    assert s.contains(r#"`v ${_imp1.x} and ${_imp1.x + 1} and ${ { x: _imp1.x }.x }`"#)
+    let nested = js(r#"import {x,y} from './x'; const t = `hello ${ x } world ${y} ${a ? x : y} ${`${x}`}`;"#)
+    assert nested.contains(r#"`hello ${ _imp1.x } world ${_imp1.y} ${a ? _imp1.x : _imp1.y} ${`${_imp1.x}`}`"#)
+}
+test "Metro folds static require and resolves weak module IDs" {
+    let o = TransformOptions {filename:"x.js",dep_map:[("./x",2)]}
+    let s = run_case("const m = require('./' + 'x'); const id = require.resolveWeak('./x');",o).code
+    assert s == "const m = _$$$$_REQUIRE(_dependencyMap[2]); const id = _dependencyMap[2];"
+    for arg in ["`./x`","'./' + 'x'",r#"('.' + (`/` + '\x78'))"#] {
+        assert run_case("require.resolveWeak($arg)",o).code == "_dependencyMap[2]"
+    }
+    let dynamic = "require('./' + name); require.resolveWeak(key); obj.require.resolveWeak('./x'); function f(require){require.resolveWeak('./x')}"
+    assert run_case(dynamic,o).code == dynamic
+    let standalone = "require('./' + 'x'); require.resolveWeak('./x');"
+    assert js(standalone) == standalone
+}
