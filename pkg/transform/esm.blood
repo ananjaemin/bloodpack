@@ -20,6 +20,13 @@ priv fn dependency_id(o:TransformOptions,request:str,token:Token) -> str fails {
 priv fn getter(name:str,expr:str) -> str {
     "Object.defineProperty(exports, '$name', {enumerable:true,get:function(){return $expr;}});"
 }
+priv fn class_key(t:Vec<Token>,i:u64) -> bool {
+    let prev = t[i-1].raw
+    let n = t[i+1].raw
+    if n != "=" && n != ";" && n != "}" && n != "(" && t[i+1].line == t[i].line { return false }
+    return (prev == "{" || prev == ";" || prev == "}" || prev == "static" || prev == "*" ||
+        t[i].line > t[i-1].line && value_end(t,i-1)) && class_body(t,t[i].parent)
+}
 priv fn imported(refs:Vec<ImportRef>,id:str) -> str {
     for item in refs { if item.id == id { return item.expr.clone() } }
     ""
@@ -180,7 +187,16 @@ priv fn lower(s:str,t:Vec<Token>,o:TransformOptions,uses:bool) -> ResultCode fai
         for k in 0..line_count(s) { lines.push(k.to_i64()) }
         return ResultCode {text:s.clone(),esm:false,lines}
     }
-    let bindings = scopes(t)
+    let bindings = Vec.new<Binding>()
+    for binding in scopes(t) {
+        let id = binding.id
+        if esm && binding.a == 0 && (id == "module" || id == "exports" || id == "require" ||
+            id == "_$$$$_REQUIRE" || id == "_$$$$_IMPORT_DEFAULT" || id == "_$$$$_IMPORT_ALL" || id == "_dependencyMap") {
+            let expr = "__local_$id"
+            while imported_name_collision(t,expr) { expr.push("_") }
+            refs.push(ImportRef {id:id.clone(),expr,platform:false})
+        } else { bindings.push(Binding {id:id.clone(),a:binding.a,b:binding.b}) }
+    }
     let body = ""
     std.text.reserve(mut body,s.len())
     let body_lines:Vec<i64> = [0]
@@ -216,10 +232,19 @@ priv fn lower(s:str,t:Vec<Token>,o:TransformOptions,uses:bool) -> ResultCode fai
                 let name = if t[k+1].raw == "*" { k+2 } else { k+1 }
                 let id = t[name].raw
                 if variable(n) {
-                    for bound in declarators(t,k+1,limit) { getters.push(getter(bound,bound)) }
+                    // A cycle can read these live getters before the initializer runs.
+                    replacement = "var"
+                    j = k+1
+                    for bound in declarators(t,k+1,limit) {
+                        let local = imported(refs,bound)
+                        getters.push(getter(bound,if local.is_empty() { bound } else { local }))
+                    }
                 } else if def && (!(t[k].raw == "function" || t[k].raw == "class") || !word(byte(id,0)) || id == "extends") {
                     replacement = "exports.default ="
-                } else { getters.push(getter(if def { "default" } else { id },id)) }
+                } else {
+                    let local = imported(refs,id)
+                    getters.push(getter(if def { "default" } else { id },if local.is_empty() { id } else { local }))
+                }
             }
         } else if prev != "." && p == "import" && n == "(" && literal(t[i+2].raw) && t[i+3].raw == ")" {
             let call = load_module(o,t[i+2].raw,t[i+2])?
@@ -249,8 +274,8 @@ priv fn lower(s:str,t:Vec<Token>,o:TransformOptions,uses:bool) -> ResultCode fai
                     break
                 }
             }
-        } else if prev != "." && (p == "__DEV__" || p == "Platform" || !refs.is_empty() && word(byte(p,0)) && !imported(refs,p).is_empty()) &&
-                  !(n == ":" && !ternary(t,i)) && !(n == "(" && t[next_token(t,i+1)].raw == "{") && !hidden(bindings,i,p) {
+        } else if prev != "." && prev != "#" && (p == "__DEV__" || p == "Platform" || !refs.is_empty() && word(byte(p,0)) && !imported(refs,p).is_empty()) &&
+                  !class_key(t,i) && !(n == ":" && !ternary(t,i)) && !(n == "(" && t[next_token(t,i+1)].raw == "{" && prev != "function" && prev != "*") && !hidden(bindings,i,p) {
             let expr = imported(refs,p)
             let platform = expr.is_empty()
             for item in refs { if item.id == p { platform = item.platform } }
@@ -271,7 +296,7 @@ priv fn lower(s:str,t:Vec<Token>,o:TransformOptions,uses:bool) -> ResultCode fai
                     }
                 }
             } else if !expr.is_empty() {
-                replacement = if n == "(" { "(0,$expr)" } else { expr.clone() }
+                replacement = if n == "(" && prev != "function" && prev != "*" { "(0,$expr)" } else { expr.clone() }
                 j = i+1
             }
             if j == i+1 && (prev == "{" || prev == ",") && (n == "," || n == "}") && t[t[i].parent].raw == "{" && !t[t[i].parent].interpolation {

@@ -1,0 +1,133 @@
+/// Which `require` calls may fail: those that a `try` block runs itself. A function in the block may be
+/// called after the `try` is over, so what it requires has to exist. Where the tokens leave a doubt,
+/// the answer is no, because a missing module then fails the build and not the app.
+namespace bp_extract
+
+/// What a `{` opens. `Closed` is the body of a function or a class, or something unknown.
+@derive(Copy, Eq)
+priv enum Brace { Try, Block, Value, Closed }
+
+/// Whether the parentheses that close at `close` are the head of a statement such as `if (x)`, or the
+/// binding of a `catch`.
+priv fn is_head(t: Vec<Token>,close: u64) -> bool {
+    let open = t[close].pair
+    if open < 2 || open >= close { return false }
+    let p: view str = t[open-1].raw
+    if p == "await" { return t[open-2].raw == "for" }
+    (control(p) || p == "catch") && t[open-2].raw != "."
+}
+/// Whether the `:` at `i` ends a `case` or the `default` of a `switch`.
+priv fn is_case(t: Vec<Token>,i: u64) -> bool {
+    let up = t[i].parent
+    if up == 0 || t[up-1].raw != ")" || !is_head(t,up-1) || t[t[up-1].pair-1].raw != "switch" { return false }
+    let j = i-1
+    while j > up {
+        let x: view str = t[j].raw
+        if x == "case" || x == "default" { return true }
+        // After another `:`, this one may give the type of a function in the case.
+        if x == ";" || x == ":" { return false }
+        j = before(t,j)
+    }
+    false
+}
+/// The token before the one at `i`, or before the group that ends there.
+priv fn before(t: Vec<Token>,i: u64) -> u64 {
+    let j = if t[i].pair > 0 && t[i].pair < i { t[i].pair } else { i }
+    if j == 0 { 0 } else { j-1 }
+}
+priv fn brace(t: Vec<Token>,start: u64) -> Brace {
+    let i = start
+    let after = false
+    loop {
+        if i == 0 { return .Closed }
+        let p: view str = t[i-1].raw
+        // The backtick before `${` is a token of one unit, unlike a name.
+        if p == "template" && t[i-1].end == t[i-1].start+1 { return .Value }
+        if i >= 2 && t[i-2].raw == "." { return .Closed }
+        match p {
+            // The next block, or the next `${` of a template. After an object it may be the body of a
+            // function, whose type is that object.
+            "}" => {
+                let open = t[i-1].pair
+                if open == 0 || open >= i-1 { return .Closed }
+                i = open
+                after = true
+                continue
+            },
+            "try" => return if after { .Block } else { .Try },
+            "{" | ";" | "else" | "do" | "finally" | "catch" => return .Block,
+            ")" => return if is_head(t,i-1) { .Block } else { .Closed },
+            ":" => return if is_case(t,i-1) { .Block } else if after { .Closed } else { .Value },
+            "=" | "(" | "," | "[" | "?" | "|" | "&" | "return" | "throw" | "..." => return if after { .Closed } else { .Value },
+            _ => return .Closed,
+        }
+    }
+}
+/// Whether the token at `i` belongs to the body of an arrow function without braces.
+priv fn in_arrow(t: Vec<Token>,i: u64) -> bool {
+    let up = t[i].parent
+    let at = i
+    let j = i-1
+    while j > up {
+        let x: view str = t[j].raw
+        if x == "=>" { return true }
+        if x == ";" || x == "," { return false }
+        // A line that begins with a name after the end of an expression is a new statement.
+        let y: view str = t[at].raw
+        if t[at].line > t[j].line && word(byte(y,0)) && !expression_start(x) && x != "new" && x != "delete" &&
+            y != "in" && y != "instanceof" && y != "as" && y != "satisfies" { return false }
+        at = if t[j].pair > 0 && t[j].pair < j { t[j].pair } else { j }
+        // The body of an arrow function ends with its brace.
+        if x == "}" && t[at-1].raw == "=>" { return false }
+        j = at-1
+    }
+    false
+}
+/// Whether the parentheses that open at `i` have the parameters of a function.
+priv fn has_params(t: Vec<Token>,i: u64) -> bool {
+    let j = t[i].pair+1
+    let x: view str = t[j].raw
+    if x == "=>" { return true }
+    if x == "{" { return !is_head(t,j-1) }
+    if x != ":" { return false }
+    // Either the type of a function follows, or the other side of a `?`.
+    while j < t.len()-8 && t[j].parent == t[i].parent && t[j].raw != ";" && t[j].raw != "," {
+        if t[j].raw == "=>" || t[j].raw == "{" { return true }
+        j = next(t,j)
+    }
+    false
+}
+/// Whether an error of the call at `start` always reaches a `try` around it.
+priv fn guarded(t: Vec<Token>,start: u64) -> bool {
+    let i = start
+    // Whether `i` opens a statement. In an object that is a method with a name such as `catch`.
+    let block = false
+    loop {
+        if in_arrow(t,i) { return false }
+        i = t[i].parent
+        if i == 0 { return false }
+        let x: view str = t[i].raw
+        if x == "(" {
+            if has_params(t,i) { return false }
+            block = t[t[i].pair+1].raw == "{"
+        } else if x == "{" {
+            match brace(t,i) {
+                .Try => return true,
+                .Closed => return false,
+                .Value => {
+                    if block { return false }
+                },
+                .Block => block = true,
+            }
+        } else { block = false }
+    }
+}
+/// A module that any other call or import needs is not optional.
+priv fn settle_optional(mut edges: Vec<DepEdge>) {
+    let needed: Set<str> = Set.new()
+    let any = false
+    for e in edges { if e.optional { any = true } }
+    if !any { return }
+    for e in edges { if !e.optional && !e.weak { let _ = needed.insert(e.request.clone()) } }
+    for i in 0..edges.len() { if needed.contains(edges[i].request) { edges[i].optional = false } }
+}

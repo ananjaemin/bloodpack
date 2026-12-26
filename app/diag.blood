@@ -13,7 +13,8 @@ priv struct ImportGraph {
     problems: Vec<str>
 }
 
-priv fn import_graph(opts: BuildOptions) -> ImportGraph needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { AppBuildError } {
+priv fn import_graph(given: BuildOptions) -> ImportGraph needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { AppBuildError } {
+    let opts = with_defaults(given)
     let entry = std.sys.Fs.resolve(opts.entry_abs) catch {
         std.sys.IoError { kind, .. } => fail build_error("Cannot read entry ${opts.entry_rel}: ${kind.message()}")
     }
@@ -32,7 +33,7 @@ priv fn import_graph(opts: BuildOptions) -> ImportGraph needs { std.sys.Fs, std.
         let jobs: Vec<u64> = []
         for i in 0..wave.len() {
             let source: str = ""
-            if wave[i].starts_with("/") && !contexts.contains(wave[i]) && !bp_bundle.is_asset_ext(wave[i]) {
+            if wave[i].starts_with("/") && !contexts.contains(wave[i]) && !bp_bundle.is_asset_ext(wave[i]) && !is_style(wave[i]) {
                 match try read_source(opts.root, wave[i]) {
                     .Ok(text) => source = text.clone(),
                     .Err(e) => graph.problems.push(e.message.clone()),
@@ -41,7 +42,7 @@ priv fn import_graph(opts: BuildOptions) -> ImportGraph needs { std.sys.Fs, std.
             sources.push(source)
             jobs.push(i)
         }
-        let requests = map_jobs(jobs, opts.parallel && jobs.len() >= PARALLEL_EXTRACTS, |i: u64| -> Requests { extract_requests(sources[i], wave[i], opts.env_defines) })
+        let requests = map_jobs(jobs, opts.parallel && jobs.len() >= PARALLEL_EXTRACTS, |i: u64| -> Requests { requests_of(opts, sources[i], wave[i]) })
         for i in 0..wave.len() {
             let path = wave[i].clone()
             let slots = Slots { dep_map: [], targets: [] }
@@ -55,7 +56,7 @@ priv fn import_graph(opts: BuildOptions) -> ImportGraph needs { std.sys.Fs, std.
                 if !asked.insert(edge.request.clone()) { continue }
                 match find_target(mut session, opts, path, edge.request, edge.mode) {
                     .Some(target) => slots.targets.push(target.clone()),
-                    .None => if !edge.weak { graph.problems.push(cannot_resolve(opts, path, edge.request).message.clone()) },
+                    .None => if !edge.weak && !edge.optional { graph.problems.push(cannot_resolve(opts, path, edge.request).message.clone()) },
                 }
             }
             if (try resolve_contexts(opts, path, requests[i].contexts, mut slots, mut contexts)) is .Err(e) { graph.problems.push(e.message) }

@@ -336,7 +336,7 @@ test "production strips comments without changing literals or ASI" {
     assert !s.contains("gone") && s.contains("const a=1\nconst b=2")
     assert s.contains("return\nx") && s.contains("a\n[0]") && s.contains("a+ +b") && s.contains("a- -b")
     let r = production(r#"const url = "http://x"; const re = /[/*]/g; const t = `/*keep*/ ${url} //keep`;"#)
-    assert r.contains("http://x") && r.contains("/[/*]/g") && r.contains(r#"`/*keep*/ ${url} //keep`"#)
+    assert r.contains("http://x") && r.contains("/[/*]/g") && r.contains(r#"`/*keep*/ ${a} //keep`"#)
 }
 test "production selects scoped blocks and nested chains" {
     let s = production("if (__DEV__) {require('dead')} if (Platform.OS === 'android') {dead()} else if (ok) {keep()} else {if (!false) {const x = 1;} else {dead()}}")
@@ -362,14 +362,14 @@ test "env defines are quoted and respect bindings and writes" {
 }
 test "Flow exported components hooks and casts" {
     let s = production("export default component Foo(a: string, b?: number, ...rest: Props) {return (a.trim(): string)} export hook useFoo(x: ?string = null): ?React.Node {return (x: Type)} component Empty() {}")
-    assert s.contains("function Foo({a,b,...rest})") && s.contains("function Empty()")
+    assert s.contains("function Foo({a,b,...c})") && s.contains("function Empty()")
     assert s.contains("function useFoo(x=null)") && s.contains("return(a.trim())") && s.contains("return(x)")
     assert s.contains("'default'") && s.contains("'useFoo'")
 }
 test "Flow declarations enums variance and nullable types" {
     let s = production("declare export default Foo; declare export function bar(): void; declare export class Baz {} declare module 'm' {} import typeof X from 'm'; export opaque type Id = string; type Props = {| +a: number, -b: ?string |}; interface I {} type More = { x: T, ... }; enum Status of string { Active = 'a', Idle = 'b' } class C { +x: number = 1; static y: ?string; } function f(a?: ?string = null): ?(A | B) {return a}")
     assert !s.contains("declare") && !s.contains("Props") && !s.contains("opaque") && !s.contains("typeof")
-    assert s.contains("Status[\"Active\"]") && s.contains("class C{x=1;static y;}") && s.contains("function f(a=null)")
+    assert s.contains("b[\"Active\"]") && s.contains("class C{x=1;static y;}") && s.contains("function f(a=null)")
 }
 test "production preserves regex and comparison boundaries" {
     let s = production(r#"const x = a / /[/*]/.test(b); const y = a <= true ? 1 : 2; const z = (a ? b : c);"#)
@@ -377,7 +377,7 @@ test "production preserves regex and comparison boundaries" {
 }
 test "Flow component aliases and renders" {
     let s = production("export component Foo(title as label: string, size?: number = 2) renders React.Node {return [label,size]}")
-    assert s.contains("function Foo({title:label,size=2}){return[label,size]}")
+    assert s.contains("function Foo({title:b,size:a=2}){return[b,a]}")
 }
 test "production preserves ASI on either side of dead code" {
     let s = production("const a = true ? 1 : dead()\nconst b = 2\nif (false) { dead() }\n(fn)(); if (false) { dead() } else if (b) keep();")
@@ -405,10 +405,10 @@ test "class initializer signs survive variance stripping" {
 }
 test "component aliases accept binding patterns" {
     assert production("component Foo(style as {a, b}: S) {}").contains("Foo({style:{a,b}})")
-    assert production("component Foo(items as [first]: T) {}").contains("Foo({items:[first]})")
+    assert production("component Foo(items as [first]: T) {}").contains("Foo({items:[a]})")
 }
 test "dead branches preserve hoisting and decimal arms" {
-    assert production("function f() { if (false) { var cache = {}; } return cache; }").contains("var cache")
+    assert production("function f() { if (false) { var cache = {}; } return cache; }").contains("var cache={};}return cache")
     assert production("if (true) {} else { function f() {} }").contains("function f")
     assert production("var y = false ? cond ? .5 : 1 : 2") == "var y=(2)"
     assert production("var y = true ? cond ? .5 : 1 : 2").contains("cond? .5:1")
@@ -434,7 +434,7 @@ test "Flow nullable method returns and class fields after generic defaults" {
 }
 test "Flow component and inline interface function signatures" {
     let s = production("declare function cast<T extends interface {}>(x: T): T; const C: component<out T>(ref?: Ref<T>, ...props: Props) = make(); function f(factory: void => interface {}, x: interface {}): unknown => string {return String}")
-    assert s.contains("C=make()") && s.contains("f(factory,x)") && !s.contains("interface") && !s.contains("=>")
+    assert s.contains("C=make()") && s.contains("f(a,x)") && !s.contains("interface") && !s.contains("=>")
 }
 test "Flow multiline arrow returns retain line count and arrow grammar" {
     let r = run_case("const f = (x: T): ReadonlyArray<{\n value: T,\n}> => [x];\nconst g = (): ?(A | B) => null;",TransformOptions {filename:"x.js"})
@@ -480,4 +480,110 @@ test "strict block functions and var hoisting in dead branches" {
     assert production("if (false) { function f() {} }").contains("function f")
     assert production("if (false && x) { var v = 1; }").contains("var v")
     assert production("'use strict'; if (true) {} else { var v = 1; }").contains("var v")
+}
+
+test "mangle bails out on dynamic scope including ancestors" {
+    let src = "const outerValue=1;function read(innerValue){return ()=>eval('outerValue+innerValue')}"
+    assert production(src).contains("outerValue=1;function read(innerValue)")
+    assert production("function read(longName){with(obj){return longName}}").contains("read(longName)")
+    assert run_case("const untouched=1",TransformOptions {filename:"x.js"}).code == "const untouched=1"
+}
+test "mangle shorthand patterns computed keys and templates" {
+    let s = production(r#"const {firstValue,secondValue=1,key:thirdValue}=obj;use({firstValue,secondValue,thirdValue},[firstValue],`${firstValue}`,{[firstValue]:1})"#)
+    assert s.contains("const{firstValue:a,secondValue:c=1,key:b}=obj")
+    assert s.contains(r#"use({firstValue:a,secondValue:c,thirdValue:b},[a],`${a}`,{[a]:1})"#)
+}
+test "mangle hoisting shadowing and closures" {
+    let s = production("function read(){use(longName);if(ok){var longName=1;} {let longName=2;use(longName)}return ()=>longName+a}")
+    assert s.contains("use(b)") && s.contains("var b=1") && s.contains("let b=2") && s.contains("()=>b+a")
+    assert production("function f(){let localName=1}use(localName)").contains("use(localName)")
+    assert production("try{go()}catch(reason){log(reason)}").contains("catch(a){log(a)}")
+    assert production("use(outerValue=>innerValue=>outerValue+innerValue)").contains("use(b=>a=>b+a)")
+}
+test "mangle keeps method names fields labels and factory identifiers" {
+    let s = production("const longName=1;class Box{longName=2;#longName;read(){return this.longName+this.#longName}}longName:while(ok){break longName}")
+    assert s.contains("longName=2;#longName;read()") && s.contains("longName:while(ok){break longName}")
+    let r = production(r#"function f(global,_$$_REQUIRE,_$$_IMPORT_DEFAULT,_$$_IMPORT_ALL,module,exports,_dependencyMap,React,arguments){return obj?.longName}"#)
+    assert r.contains(r#"(global,_$$_REQUIRE,_$$_IMPORT_DEFAULT,_$$_IMPORT_ALL,module,exports,_dependencyMap,React,arguments)"#)
+}
+test "Flow class fields with chained arrows and large generic bases" {
+    let s = js("class A extends React.Component<Props, {fontSize:number,blocks:number,textMetrics: Readonly<{ascender:number,capHeight:number,descender:number,height:number,text?:string,width:number,x:number,xHeight:number,y:number,}>,},> { f: string => boolean => void = key => value => use(key,value); state: {\n textMetrics: Readonly<{x:number}>,\n} = {textMetrics: data}; }")
+    assert s.contains("key => value") && s.contains("textMetrics: data") && !s.contains("boolean") && !s.contains("Readonly")
+}
+test "wrapper collisions preserve locals and public exports" {
+    let s = js("let module=null; function read(){module = obj.module;return module} export const exports=read(); export default module;")
+    assert s.contains("__local_module = obj.module") && s.contains("return __local_module") && s.contains("exports.default = __local_module") && s.contains("return __local_exports;")
+    let f = js("export function require(x){return x} export class _dependencyMap {}")
+    assert f.contains("function __local_require(") && f.contains("class __local__dependencyMap")
+}
+test "namespace as JS parameter" {
+    let s = "function uuidv5(name, namespace) { return namespace; }"
+    assert run_case(s,TransformOptions {filename:"uuid.js"}).code == s
+}
+test "instantiation expressions and comparisons" {
+    let s = js("schedule(run<Args, R>, fun); use(fn<T>); const x = fn<T>; [fn<T>]")
+    assert s.contains("schedule") && !s.contains("<")
+    let c = "a < b, c > d; x < y && z > w; a<b,c>d;"
+    assert js(c) == c
+}
+test "satisfies chains and anonymous generic functions" {
+    let s = js("const a = {} as const satisfies Record<K,V>; const b = obj satisfies T; const f = function <Item = any>(x: Item){return x}")
+    assert s.contains("return x") && !s.contains("satisfies") && !s.contains("Item") && !s.contains("Record")
+}
+test "TS assertions and nested type arguments" {
+    let o = TransformOptions {filename:"ref.ts"}
+    let s = run_case("items.push(<Item>{x:1}); const f = <Ref<T>>((ref) => ref);",o).code
+    assert s.contains("{x:1}") && s.contains("((ref)") && !s.contains("<")
+    let c = "a < b, c > d; x < y && z > w;"
+    assert run_case(c,o).code == c
+    assert js("const el = <Item>text</Item>").contains("createElement")
+}
+test "private readonly members and setter commas" {
+    let s = js("class C { readonly #field: T; set x(\n value: boolean,\n) {this.#field=value} set [key](v,) {} }")
+    assert s.contains("#field") && !s.contains("readonly") && !s.contains(",") && !s.contains("boolean")
+}
+test "circular reads use hoisted live variables" {
+    let s = js("require('polyfill'); export const Headers = global.Headers; export let n=0; n++;")
+    assert s.contains("var Headers") && s.contains("return Headers;") && s.contains("var n") && s.contains("return n;") && s.contains("n++")
+}
+test "division after keyword properties exposes operands to mangling" {
+    let s = production("(function(){const o={default:10};const scale=2;\nconst r = o.default / scale // ratio\nconsole.log(r)})();")
+    assert !s.contains("scale") && !s.contains("ratio") && s.contains(".default/")
+    let c = production("const total=2; use(o.if(1) / total / 1, o?.of / total / 1);")
+    assert !c.contains("total") && c.contains(".if(1)/")
+    for key in ["in","return","case","do","else","typeof","void","throw","await"] {
+        assert !production("const divisor=2;use(o.$key / divisor / 1)").contains("divisor")
+    }
+    assert !production("class C{#default;f(){const divisor=2;return this.#default / divisor / 1}}").contains("divisor")
+}
+test "TS keyword property comparisons survive assertion stripping" {
+    let o = TransformOptions {filename:"x.ts"}
+    for s in ["if (o.yield < 0 || o.yield > 100) ok()", "p.of < lo || p.of > hi", "s?.default < 10 && s.default > 0", "class C{#yield;f(){return this.#yield < 0 || this.#yield > 100}}"] {
+        assert run_case(s,o).code == s
+    }
+}
+test "logical assignment preserves inferred names" {
+    for op in ["||=","&&=","??="] {
+        assert production("let myFn; myFn $op () => {}; use(myFn.name)").contains("myFn.name")
+    }
+}
+test "class property does not introduce class fields" {
+    let s = "el.class || { key: v => w => 1 }; el?.class || { key: v => w => 1 }"
+    assert js(s) == s
+}
+test "assertion keywords after line breaks start calls" {
+    let s = "q\nas(3)\nsatisfies(4)"
+    assert js(s) == s
+}
+test "wrapper locals leave class keys intact" {
+    let s = js("export const exports=3; class A { static exports = 3; exports = exports; exports(){return exports} }")
+    assert s.contains("static exports = 3; exports = __local_exports; exports(){return __local_exports}")
+}
+test "instantiation before ASI preserves comparisons" {
+    let compact = "a<b>\nc"
+    assert run_case(compact,TransformOptions {filename:"x.js"}).code == compact
+    let s = js("const g = f<number>\nnextLine()")
+    assert !s.contains("<") && s.contains("\nnextLine()")
+    let c = "a < b >\nc; a<b >\nc; a<b>c"
+    assert js(c) == c
 }

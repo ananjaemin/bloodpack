@@ -9,8 +9,8 @@ namespace bloodpack
 
 /// Changes with the format, and whenever a package other than `bp_transform` gives another bundle for
 /// the same files.
-priv const SNAPSHOT_VERSION: str = "bp-snapshot-2"
-priv const MODULES_VERSION: str = "bp-modules-1"
+priv const SNAPSHOT_VERSION: str = "bp-snapshot-3"
+priv const MODULES_VERSION: str = "bp-modules-2"
 
 /// From how many paths on threads are worth their start.
 priv const PARALLEL_STATS: u64 = 128
@@ -491,7 +491,7 @@ priv fn read_snapshot(bytes: [u8], parallel: bool) -> Option<Snapshot> needs { s
 /// `mods-*` for everything that the results depend on besides the text, the path and Fast Refresh.
 priv fn modules_name(opts: BuildOptions) -> str {
     let digest = name_of([MODULES_VERSION.clone(), TRANSFORM_CACHE_VERSION.clone(), opts.root.clone(), opts.platform.clone(),
-        "${opts.dev} ${opts.minify} ${jsx_name(opts.jsx)}", defines_text(opts.env_defines)])
+        "${opts.dev} ${opts.minify} ${jsx_name(opts.jsx)} ${opts.routes ?? ""}", defines_text(opts.env_defines)])
     "mods-$digest"
 }
 
@@ -502,7 +502,7 @@ priv fn put_requests(mut out: std.bytes.Bytes, r: Requests) {
     put_number(mut out, r.edges.len())
     for edge in r.edges {
         put_text(mut out, edge.request)
-        out.push_byte(if edge.mode == "import" { 1 } else { 0 } + if edge.weak { 2 } else { 0 })
+        out.push_byte(if edge.mode == "import" { 1 } else { 0 } + if edge.weak { 2 } else { 0 } + if edge.optional { 4 } else { 0 })
     }
     put_number(mut out, r.contexts.len())
     for call in r.contexts {
@@ -517,7 +517,7 @@ priv fn take_requests(bytes: [u8], mut at: u64) -> Option<Requests> {
     for _ in 0..take_count(bytes, mut at)? {
         let request = take_text(bytes, mut at)?
         let bits = take_byte(bytes, mut at)?
-        r.edges.push(Edge { request, mode: if (bits & 1) != 0 { "import" } else { "require" }, weak: (bits & 2) != 0 })
+        r.edges.push(Edge { request, mode: if (bits & 1) != 0 { "import" } else { "require" }, weak: (bits & 2) != 0, optional: (bits & 4) != 0 })
     }
     for _ in 0..take_count(bytes, mut at)? {
         let texts = take_texts(bytes, mut at)?

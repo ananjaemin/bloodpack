@@ -109,7 +109,7 @@ priv fn needs_gap(x:str,y:str) -> bool {
     if a == b && (a == 43 || a == 45 || a == 47 || a == 42 || a == 38 || a == 124 ||
        a == 63 || a == 60 || a == 62 || a == 46) { return true }
     x == "!" && y == "--" || a == 47 && b == 42 || a == 63 && b == 46 || a == 60 && b == 33 || x == "--" && b == 62 ||
-        b == 61 && !word(a) || a == 61 && b == 62
+        b == 61 && !word(a) && a != 41 && a != 93 && a != 125 || a == 61 && b == 62
 }
 
 priv fn strict_directive(t:Vec<Token>) -> bool {
@@ -133,6 +133,7 @@ priv fn hoisted(t:Vec<Token>,start:u64,end:u64,strict:bool) -> bool {
 }
 priv fn compact(input:ResultCode,json:bool,t:Vec<Token>) -> ResultCode {
     let s = input.text
+    let aliases:Vec<str> = if json { [] } else { rename_locals(t) }
     let strict = input.esm || strict_directive(t)
     let limit = t.len()-8
     // Forward jumps discard dead ranges without rescanning or copying the live
@@ -192,7 +193,7 @@ priv fn compact(input:ResultCode,json:bool,t:Vec<Token>) -> ResultCode {
             if taken { jump[colon] = end; i = q+1 } else { i = colon+1 }
             continue
         }
-        let raw = s[t[i].start..t[i].end]
+        let raw = if !aliases.is_empty() && !aliases[i].is_empty() { aliases[i] } else { s[t[i].start..t[i].end] }
         if raw.is_empty() { return input.clone() }
         if t[i].interpolation {
             append_span(mut out,mut lines,s[t[last].end..t[i].start],t[last].line)

@@ -4,7 +4,10 @@ namespace bp_extract
 pub enum EdgeMode { Import, Require }
 pub struct DepEdge {
     pub request: str, pub mode: EdgeMode, pub is_async: bool, pub weak: bool,
-    pub start: u64, pub line: u64, pub column: u64
+    pub start: u64, pub line: u64, pub column: u64,
+    /// A `require` that a `try` block runs itself. Nothing else in the file needs the module, so the
+    /// app expects that it may be missing.
+    pub optional: bool = false
 }
 @derive(std.Json)
 pub struct ComputedCall { pub kind: str, pub problem: Option<str>, pub line: u64, pub column: u64 }
@@ -68,6 +71,7 @@ pub fn extract(source: str, filename: str) -> ExtractResult {
     if name.ends_with(".json") { return move result }
     let t = lex(source,!name.ends_with("ts"))
     let hidden:Vec<bool> = if has_require { shadows(t) } else { [] }
+    let has_try = has_require && source.contains("try")
     let alias = false
     for i in 1..t.len()-8 {
         if t[i].line != t[i-1].line || t[i].raw == ";" || t[i].raw == "{" || t[i].raw == "}" { alias = false }
@@ -98,10 +102,14 @@ pub fn extract(source: str, filename: str) -> ExtractResult {
             }
         } else if !member || weak {
             let mode: EdgeMode = if imp { .Import } else { .Require }
-            if (args.len() == 1 || imp && !args.is_empty()) && add(mut result,t,args[0],mode,imp,weak) { continue }
+            if (args.len() == 1 || imp && !args.is_empty()) && add(mut result,t,args[0],mode,imp,weak) {
+                if has_try && !imp && !weak && guarded(t,i) { result.edges[result.edges.len()-1].optional = true }
+                continue
+            }
         } else if kind != "require.unstable_importMaybeSync" { continue }
         result.computed.push(ComputedCall {kind:move kind,problem:move problem,line:t[i].line,column:t[i].column})
     }
+    settle_optional(mut result.edges)
     move result
 }
 pub fn extract_json(source: str, filename: str) -> str {

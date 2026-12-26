@@ -142,6 +142,87 @@ test "disabled and weak modules and images have virtual modules" {
     }
 }
 
+@timeout(ms: 60000)
+test "an image with only some densities resolves, and a new density ends the snapshot" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put(root, "tsconfig.json", "{\"compilerOptions\":{\"paths\":{\"@/*\":[\"./*\"]}}}")?
+        put(root, "src/index.js", "globalThis.images = [require('../img/thumb.png'), require('@/img/alias.png'), require('kit/img/k.png'), require('../img/os.png')];")?
+        put(root, "img/thumb@2x.png", "two")?
+        put(root, "img/alias@1.5x.png", "one and a half")?
+        put(root, "img/os@3x.ios.png", "ios")?
+        put(root, "img/os@2x.android.png", "android")?
+        put(root, "node_modules/kit/package.json", "{\"name\":\"kit\"}")?
+        put(root, "node_modules/kit/img/k@3x.png", "three")?
+        let plain = options(root, "src/index.js")
+        let cached = BuildOptions { cache_dir: .Some("$root/cache"), ..plain.clone() }
+        let built = build_bundle(cached)?
+        assert built.assets.len() == 4 && built.assets[0].name == "thumb" && built.assets[0].scales == [2.0]
+        assert module_named(built.modules, "img/thumb@2x.png").code.contains("\"scales\":[2]") && module_named(built.modules, "img/alias@1.5x.png").id != 999
+        assert built.assets[2].files == ["$root/node_modules/kit/img/k@3x.png"] && built.assets[3].files == ["$root/img/os@3x.ios.png"]
+        assert build_bundle(BuildOptions { platform: "android", ..plain.clone() })?.assets[3].files == ["$root/img/os@2x.android.png"]
+        assert run_node(root, "${built.code}console.log(images.map(x => x.name + x.scales).join());")? == "thumb2,alias1.5,k3,os3\n"
+
+        // A path and the densities of the first and third image with it.
+        for step in [("img/thumb@3x.png", "2,3 3"), ("img/thumb.png", "1,2,3 3"), ("node_modules/kit/img/k@2x.png", "1,2,3 2,3")] {
+            let _ = build_bundle(cached)?
+            assert "${step.0}: ${has_snapshot(cached)}" == "${step.0}: true"
+            put(root, step.0, "new")?
+            assert "${step.0}: ${has_snapshot(cached)}" == "${step.0}: false"
+            let after = build_bundle(cached)?
+            assert "${step.0}: ${difference(after, build_bundle(plain)?)}" == "${step.0}: "
+            assert run_node(root, "${after.code}console.log(images[0].scales.join() + ' ' + images[2].scales.join());")? == "${step.1}\n"
+        }
+        let _ = build_bundle(cached)?
+        assert has_snapshot(cached)
+        std.sys.Fs.remove("$root/img/thumb.png")?
+        assert !has_snapshot(cached)
+        assert build_bundle(cached)?.assets[0].scales == [2.0, 3.0]
+        std.sys.Fs.remove("$root/img/thumb@2x.png")?
+        std.sys.Fs.remove("$root/img/thumb@3x.png")?
+        assert message_of(try build_bundle(cached)) == "Cannot resolve '../img/thumb.png' from src/index.js (ios)"
+    }
+}
+
+@timeout(ms: 60000)
+test "a missing package in a try block throws MODULE_NOT_FOUND where the app catches it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        // The later calls run outside of any module, where the runtime reports other errors as fatal.
+        let source = "let first = 'none';\ntry { first = require('missing-pkg'); } catch (e) { first = e.code + ' ' + e.message; }\nglobalThis.first = first;\nglobalThis.load = () => { try { return require('missing-pkg').name; } catch (e) { return e.code; } };\n"
+        put(root, "index.js", source)?
+        put(root, "node_modules/other/index.js", "1;")?
+        let head = "globalThis.ErrorUtils = {reportFatalError(e) { console.log('fatal', e.message); }};\n"
+        let tail = "console.log(first, load(), load());"
+        for dev in [true, false] {
+            let plain = BuildOptions { dev, minify: !dev, ..options(root, "index.js") }
+            let cached = BuildOptions { cache_dir: .Some("$root/cache"), ..plain.clone() }
+            let built = build_bundle(cached)?
+            assert built.module_count == 2
+            let want = "MODULE_NOT_FOUND Cannot find module 'missing-pkg' MODULE_NOT_FOUND MODULE_NOT_FOUND\n"
+            assert has_snapshot(cached) && difference(build_bundle(cached)?, built) == ""
+            // This writes a file, which ends the snapshot.
+            assert run_node(root, "$head${built.code}$tail")? == want
+            // The stored modules know it too.
+            let state = BuildState.new()
+            assert difference(rebuild_bundle(cached, mut state)?, built) == "" && !state.unsaved
+
+            let _ = build_bundle(cached)?
+            assert has_snapshot(cached)
+            put(root, "node_modules/missing-pkg/index.js", "exports.name = 'here';")?
+            assert !has_snapshot(cached)
+            assert run_node(root, "$head${build_bundle(cached)?.code}$tail")? == "{ name: 'here' } here here\n"
+            std.sys.Fs.remove("$root/node_modules/missing-pkg/index.js")?
+        }
+        put(root, "index.js", "${source}require('missing-pkg');")?
+        assert message_of(try build_bundle(options(root, "index.js"))) == "Cannot resolve 'missing-pkg' from index.js (ios)"
+    }
+}
+
 test "a transform from the disk gives the same bundle, and a damaged one is made again" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bp-app-")?
@@ -599,6 +680,55 @@ test "trace, cycles and impact read the resolved graph" {
     }
 }
 
+test "style sheets have no styles in an app" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put(root, "index.js", "require('./global.css'); globalThis.styles = require('./view.module.css');")?
+        put(root, "global.css", "@import 'none.css';\n:root { --a: 1 }")?
+        put(root, "view.module.css", ".a { color: red }")?
+        let opts = options(root, "index.js")
+        for dev in [true, false] {
+            let built = build_bundle(BuildOptions { dev, minify: !dev, ..opts.clone() })?
+            assert built.module_count == 3 && module_named(built.modules, "global.css").code.is_empty()
+            assert run_node(root, "${built.code}console.log(JSON.stringify(styles));")? == "{\"unstable_styles\":{}}\n"
+        }
+        assert cycles_report(opts)?.modules == 3 && cycles_report(opts)?.problems.is_empty()
+    }
+}
+
+test "a vector image of Android is an asset and no code" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put(root, "index.js", "globalThis.icon = require('./icon.xml');")?
+        put(root, "icon.xml", "<vector />")?
+        let built = build_bundle(options(root, "index.js"))?
+        assert built.assets.len() == 1 && built.assets[0].asset_type == "xml" && !built.code.contains("<vector")
+        assert run_node(root, "${built.code}console.log(icon.name, icon.type);")? == "icon xml\n"
+    }
+}
+
+test "the diagnostic commands know densities and optional modules" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put(root, "index.js", "require('./view'); try { require('gone'); } catch {}")?
+        put(root, "view.js", "require('./img/a.png'); require('./index');")?
+        put(root, "img/a@2x.png", "two")?
+        let opts = options(root, "index.js")
+        let trace = trace_report(opts, "img/a@2x.png")?
+        assert trace.path == ["index.js", "view.js", "img/a@2x.png"] && trace.problems.is_empty()
+        let cycles = cycles_report(opts)?
+        assert cycles.modules == 3 && cycles.cycles.len() == 1 && cycles.problems.is_empty()
+        let impact = impact_report(opts, ["img/a@2x.png"])?
+        assert impact.affected == ["index.js", "view.js", "img/a@2x.png"] && impact.unused.is_empty() && impact.problems.is_empty()
+    }
+}
+
 test "doctor names what an app has and prints no value" {
     provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("bp-app-")?
@@ -796,6 +926,20 @@ test "Expo Router finds the routes of the app through its variables" {
                     assert run_node(root, "${built.code}\nconsole.log(routes.keys().join(), routes('./home.js').name);")? == "./home.js home\n"
                     assert trace_report(opts, "src/app/home.js")?.path[1] == "node_modules/expo-router/_ctx.js"
                 }
+            }
+        }
+        // Expo Router 58 has the call one directory deeper. A file of the app may have it too.
+        put(root, "node_modules/expo-router/_ctx.js", "export * from './_ctx/_ctx';\n")?
+        put(root, "node_modules/expo-router/_ctx/_ctx.ios.js", "export const ctx = require.context(${forms[0]});\n")?
+        put(root, "lib/deep/own.js", "globalThis.own = require.context(${forms[0]});\n")?
+        put(root, "index.js", "globalThis.routes = require('expo-router/_ctx').ctx;\nrequire('./lib/deep/own');\n")?
+        provide { std.sys.Env.Test } {
+            for given in ["", "$root/src/app", "../../src/app"] {
+                if !given.is_empty() { std.sys.Env.Test.set("EXPO_ROUTER_APP_ROOT", given) }
+                let opts = BuildOptions { env_defines: load_env(root, "ios", true).env_defines, ..options(root, "index.js") }
+                let code = build_bundle(opts)?.code
+                assert run_node(root, "$code\nconsole.log(routes.keys().join(), own.keys().join());")? == "./home.js ./home.js\n"
+                assert trace_report(opts, "src/app/home.js")?.path[1] == "lib/deep/own.js"
             }
         }
         // The line is that of the source, also after text that is not ASCII and a variable that is longer than its value.

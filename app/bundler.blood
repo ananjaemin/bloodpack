@@ -26,6 +26,8 @@ pub struct BuildOptions {
     /// What `process.env.NAME` becomes in the code. `load_env` leaves out names that may be secrets.
     /// A build adds `NODE_ENV` and `EXPO_OS` when they are missing.
     pub env_defines: Vec<(str, str)> = []
+    /// The directory that `EXPO_ROUTER_APP_ROOT` means. A build sets it itself.
+    pub routes: Option<str> = .None
     /// Uses all processors. The bundle and its map are the same either way.
     pub parallel: bool = true
 }
@@ -42,7 +44,7 @@ pub struct BuiltBundle {
 
 /// Changes whenever `bp_transform` gives other output for the same input, so that old entries on
 /// disk are not used again.
-priv const TRANSFORM_CACHE_VERSION: str = "bp-transform-6"
+priv const TRANSFORM_CACHE_VERSION: str = "bp-transform-7"
 
 // From how many jobs on threads are worth their start.
 priv const PARALLEL_READS: u64 = 8
@@ -57,6 +59,9 @@ priv const RN_SETUP: str = "react-native/Libraries/Core/InitializeCore"
 /// What `asset_module_js` requires. A project without React Native gets `ASSET_REGISTRY_CODE`.
 priv const ASSET_REGISTRY: str = "react-native/Libraries/Image/AssetRegistry"
 priv const ASSET_REGISTRY_CODE: str = "module.exports = { registerAsset: function(asset) { return asset; } };"
+
+/// The densities that React Native has names for. The first that is there names the module.
+priv const DENSITIES: [str; 7] = ["", "@1x", "@1.5x", "@2x", "@3x", "@4x", "@0.75x"]
 
 // Modules without a file. No absolute path looks like these.
 priv const VIRTUAL_EMPTY: str = "bloodpack:empty"
@@ -83,6 +88,8 @@ priv struct Edge {
     request: str
     mode: str
     weak: bool
+    /// The app catches the error when the module is missing.
+    optional: bool
 }
 
 /// What a module asks for: other modules, and directories through `require.context`.
@@ -237,8 +244,26 @@ priv fn jsx_runtime_name(dev: bool) -> str { if dev { "react/jsx-dev-runtime" } 
 priv fn find_target(mut session: bp_resolver.Session, opts: BuildOptions, from: str, request: str, mode: str) -> Option<str>
     needs { std.sys.Fs }
 {
-    let path = session.resolve(opts.root, from, request, opts.platform, mode)?
+    let path = session.resolve(opts.root, from, request, opts.platform, mode) ?? find_density(mut session, opts, from, request, mode)?
     .Some(if path == bp_resolver.EMPTY_MODULE { VIRTUAL_EMPTY.clone() } else { path })
+}
+
+/// The file for the image `icon.png` when only names such as `icon@2x.png` or `icon.ios.png` are there.
+/// `resolve_asset` then finds the others beside it. The resolver looks for each name, so that packages
+/// and aliases work, and a snapshot knows which names would change the answer.
+priv fn find_density(mut session: bp_resolver.Session, opts: BuildOptions, from: str, request: str, mode: str) -> Option<str>
+    needs { std.sys.Fs }
+{
+    if !bp_bundle.is_asset_ext(request) { return .None }
+    let dot = std.bytes.rfind_byte(request, '.')?
+    for density in DENSITIES {
+        for suffix in [".${opts.platform}", ".native", ""] {
+            let name = "${request[..dot]}$density$suffix${request[dot..]}"
+            if name == request { continue }
+            if session.resolve(opts.root, from, name, opts.platform, mode) is .Some(path) { return .Some(path) }
+        }
+    }
+    .None
 }
 
 priv fn cannot_resolve(opts: BuildOptions, from: str, request: str) -> AppBuildError {
@@ -258,6 +283,9 @@ priv fn line_at(text: str, offset: u64) -> u64 {
     line
 }
 
+/// `extract_requests` with the variables that the file sees.
+priv fn requests_of(opts: BuildOptions, source: str, path: str) -> Requests { extract_requests(source, path, file_env(opts, path, source)) }
+
 priv fn extract_requests(source: str, path: str, defines: Vec<(str, str)>) -> Requests {
     let edges: Vec<Edge> = []
     let text = fold_context_env(source, defines)
@@ -266,7 +294,7 @@ priv fn extract_requests(source: str, path: str, defines: Vec<(str, str)>) -> Re
     for ctx in calls { contexts.push(ContextCall { ctx: ctx.clone(), line: line_at(text, ctx.start) }) }
     for edge in found {
         let mode: str = match edge.mode { .Import => "import", .Require => "require" }
-        edges.push(Edge { request: edge.request.clone(), mode, weak: edge.weak })
+        edges.push(Edge { request: edge.request.clone(), mode, weak: edge.weak, optional: edge.optional })
     }
     Requests { edges, contexts }
 }
@@ -281,7 +309,7 @@ priv fn resolve_edges(mut session: bp_resolver.Session, opts: BuildOptions, path
         let found = find_target(mut session, opts, path, edge.request, edge.mode)
         let target: str = if found is .Some(file) { file.clone() }
             else if is_asset && edge.request == ASSET_REGISTRY { VIRTUAL_ASSET_REGISTRY.clone() }
-            else if edge.weak { "$VIRTUAL_MISSING${edge.request}" }
+            else if edge.weak || edge.optional { "$VIRTUAL_MISSING${edge.request}" }
             else { fail cannot_resolve(opts, path, edge.request) }
         slots.add(edge.request, target)
     }
@@ -344,11 +372,13 @@ priv fn defines_text(defines: Vec<(str, str)>) -> str {
 
 /// `bp_transform` for one file. It reads nothing else, so it can run on any thread.
 priv fn transform_file(opts: BuildOptions, path: str, source: str, dep_map: Vec<(str, u64)>, fast_refresh: bool) -> Result<Transformed, bp_transform.TransformError> {
+    let defines = file_env(opts, path, source)
+    let text = fold_context_env(source, defines)
     let options = bp_transform.TransformOptions {
         filename: path.clone(),
         platform: opts.platform.clone(),
         minify: opts.minify,
-        env_defines: opts.env_defines.clone(),
+        env_defines: defines,
         dev: opts.dev,
         fast_refresh,
         jsx: opts.jsx,
@@ -357,7 +387,7 @@ priv fn transform_file(opts: BuildOptions, path: str, source: str, dep_map: Vec<
         // entry matches no specifier, so the transform reports what the extractor did not see.
         dep_map: if dep_map.is_empty() { [("\0", 0)] } else { dep_map.clone() },
     }
-    let bp_transform.TransformOutput { code, orig_lines, synthetic_deps, .. } = (try bp_transform.transform(fold_context_env(source, opts.env_defines), options))?
+    let bp_transform.TransformOutput { code, orig_lines, synthetic_deps, .. } = (try bp_transform.transform(text, options))?
     .Ok(Transformed { code, lines: orig_lines, jsx_runtime: !synthetic_deps.is_empty() })
 }
 
@@ -411,7 +441,8 @@ priv fn virtual_code(name: str) -> str {
     if name == VIRTUAL_EMPTY { return "module.exports = {};" }
     if name == VIRTUAL_ASSET_REGISTRY { return ASSET_REGISTRY_CODE.clone() }
     let message = std.json.encode("Cannot find module '${name[VIRTUAL_MISSING.len()..]}'")
-    "throw new Error($message);"
+    // `missing` tells the runtime that the caller handles the error, so that it does not report it.
+    "var e = new Error($message); e.code = \"MODULE_NOT_FOUND\"; e.missing = module.id; throw e;"
 }
 
 /// A module of the current wave on its way into the bundle.
@@ -461,6 +492,14 @@ priv fn read_source(root: str, path: str) -> str needs { std.sys.Fs } fails { Ap
     }
 }
 
+priv fn is_style(path: str) -> bool { path.ends_with(".css") || path.ends_with(".scss") || path.ends_with(".sass") }
+
+/// What Expo makes of a style sheet on iOS and Android, where only the web has styles of that kind.
+priv fn style_code(path: str) -> str {
+    let name = std.path.file_name(path) ?? ""
+    if name.contains(".module.") { "module.exports = { unstable_styles: {} };" } else { "" }
+}
+
 priv fn read_item(opts: BuildOptions, path: str, contexts: Map<str, Context>) -> Item
     needs { std.sys.Fs } fails { AppBuildError }
 {
@@ -479,6 +518,7 @@ priv fn read_item(opts: BuildOptions, path: str, contexts: Map<str, Context>) ->
         let js = bp_bundle.asset_module_js(asset)
         return Item.of_file(path, "$path.js", .Some(asset), js)
     }
+    if is_style(path) { return Item.of_code(path, shown(opts.root, path), style_code(path), []) }
     Item.of_file(path, path, .None, read_source(opts.root, path)?)
 }
 
@@ -568,7 +608,7 @@ priv fn load_wave(mut session: bp_resolver.Session, mut state: BuildState, opts:
         let digest = if hashes { std.crypto.sha256(items[i].source) } else { NO_DIGEST }
         let key = stored_key(items[i].path, is_refreshed(opts, items[i].path, items[i].asset.is_some()))
         if hashes && state.stored.get_view(key) is .Some(m) && m.digest == digest { return Looked { digest, requests: .None } }
-        Looked { digest, requests: .Some(extract_requests(items[i].source, items[i].filename, opts.env_defines)) }
+        Looked { digest, requests: .Some(requests_of(opts, items[i].source, items[i].filename)) }
     })
     let at: u64 = 0
     for one in move looked {
@@ -691,7 +731,7 @@ priv fn native_setup(mut session: bp_resolver.Session, mut state: BuildState, op
 
 /// What the results in `BuildState.memo` depend on. The text of the config files is in the rules.
 priv fn config_of(opts: BuildOptions, tsconfig: Option<bp_resolver.TsconfigPaths>) -> str {
-    let out: str = "${opts.platform} ${opts.dev} ${opts.fast_refresh} ${opts.minify} ${jsx_name(opts.jsx)}\n${defines_text(opts.env_defines)}"
+    let out: str = "${opts.platform} ${opts.dev} ${opts.fast_refresh} ${opts.minify} ${jsx_name(opts.jsx)} ${opts.routes ?? ""}\n${defines_text(opts.env_defines)}"
     let .Some(paths) = tsconfig else { return out }
     out.push("${std.json.encode(paths.inputs)} ${std.json.encode(paths.base_url)}\n")
     for rule in paths.rules { out.push("${std.json.encode(rule.prefix)} ${std.json.encode(rule.suffix)} ${rule.has_star} ${std.json.encode(rule.targets)}\n") }
@@ -809,8 +849,8 @@ pub fn build_bundle(opts: BuildOptions) -> BuiltBundle needs { std.sys.Fs, std.s
     built
 }
 
-priv fn with_defaults(given: BuildOptions) -> BuildOptions {
-    BuildOptions { env_defines: with_build_env(given.env_defines, given.platform, given.dev), ..given.clone() }
+priv fn with_defaults(given: BuildOptions) -> BuildOptions needs { std.sys.Fs } {
+    BuildOptions { env_defines: with_build_env(given.env_defines, given.platform, given.dev), routes: routes_of(given.root, given.env_defines), ..given.clone() }
 }
 
 /// `build_bundle` after an edit. A path keeps its ID for as long as it stays in the bundle. One that

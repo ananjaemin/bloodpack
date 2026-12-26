@@ -1,0 +1,192 @@
+namespace bp_transform
+
+// A spelling gets one fresh name throughout the module, including shadowing
+// declarations. Require a single proven binding range covering *every* use.
+// This avoids chained scope lookups and keeps unresolved references intact.
+priv struct LocalName {
+    first:u64, last:u64, count:u64, blocked:bool = false, bound:bool = false,
+    replacement:str = "", link:u64 = 0
+}
+priv fn protected_name(x:str) -> bool {
+    match x {
+        "arguments" | "this" | "super" | "global" | "globalThis" | "window" | "self" |
+        "module" | "exports" | "require" | r#"_$$_REQUIRE"# | r#"_$$_IMPORT_DEFAULT"# |
+        r#"_$$_IMPORT_ALL"# | "_dependencyMap" | r#"$RefreshReg$"# | r#"$RefreshSig$"# |
+        "React" | "eval" | "await" | "yield" | "let" | "static" | "implements" |
+        "interface" | "package" | "private" | "protected" | "public" | "as" | "of" |
+        "in" | "do" | "if" | "async" | "get" | "set" | "from" | "using" | "class" |
+        "break" | "case" | "catch" | "const" | "continue" | "debugger" | "default" |
+        "delete" | "else" | "enum" | "export" | "extends" | "false" | "finally" |
+        "for" | "function" | "import" | "instanceof" | "new" | "null" | "return" |
+        "switch" | "throw" | "true" | "try" | "typeof" | "var" | "void" | "while" |
+        "with" | "__proto__" | "template" => true
+        _ => false
+    }
+}
+priv fn short_name(index:u64) -> str {
+    let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$"
+    let digit = index%54
+    let tail = alphabet[digit..digit+1]
+    if index < 54 { return tail.clone() }
+    "${short_name(index/54-1)}${tail}"
+}
+priv fn bind_pattern(t:Vec<Token>,ids:Vec<u64>,mut names:Vec<LocalName>,at:u64,a:u64,b:u64) {
+    let i = at
+    if t[i].raw == "..." { i += 1 }
+    if t[i].raw == "{" || t[i].raw == "[" || t[i].raw == "(" {
+        let j = i+1
+        while j < t[i].pair {
+            if t[j].raw == "," { j += 1; continue }
+            let end = next_token(t,j)
+            let target = if t[i].raw == "{" && t[end].raw == ":" { end+1 } else { j }
+            bind_pattern(t,ids,mut names,target,a,b)
+            while j < t[i].pair && t[j].raw != "," { j = next_token(t,j) }
+        }
+        return
+    }
+    let k = ids[i]
+    if k > 0 && names[k].first >= a && names[k].last < b { names[k].bound = true }
+}
+
+priv fn rename_locals(t:Vec<Token>) -> Vec<str> {
+    let n = t.len()-8
+    let ids = Vec.filled<u64>(t.len(),0)
+    let names:Vec<LocalName> = [LocalName {first:0,last:0,count:0}]
+    let seen:Map<str,u64> = Map.with_capacity(n/5)
+    let shorthand = Vec.filled<bool>(t.len(),false)
+    let functions = Vec.filled<u64>(t.len(),0)
+    let classes = Vec.filled<bool>(t.len(),false)
+    for i in 1..n {
+        let x = t[i].raw
+        let before = t[i-1].raw
+        let after = t[i+1].raw
+        if x == "" || x == "\\" || x == "eval" || x == "with" { return [] }
+        if x == "class" && before == "extends" { return [] }
+        if x == "class" && before != "." && after != ":" && after != "(" {
+            let j = i+1
+            while j < n && t[j].raw != "{" && t[j].raw != ";" { j = next_token(t,j) }
+            if j < n { classes[j] = true }
+        }
+        let c = byte(x,0)
+        if !word(c) || c >= 48 && c <= 57 { continue }
+        let k = names.len()
+        if seen.get_cloned_str(x) is .Some(id) { k = id }
+        else {
+            seen.insert(x.clone(),k)
+            names.push(LocalName {first:n,last:0,count:0,blocked:x.len() < 2 || protected_name(x)})
+        }
+        if before == "." || before == "#" || (before == "break" || before == "continue") && t[i-1].line == t[i].line { continue }
+        let parent = t[i].parent
+        let brace = t[parent].raw == "{" && !t[parent].interpolation
+        let key = brace && (before == "{" || before == ",")
+        if key && after == ":" { continue }
+        if after == "(" && t[t[i+1].pair+1].raw == "{" && brace && (key || before == "get" || before == "set" || before == "*" || before == "async") {
+            names[k].blocked = true
+        }
+        if classes[parent] || after == ":" && !key || before == "function" || before == "class" ||
+           before == "*" && i > 1 && t[i-2].raw == "function" { names[k].blocked = true }
+        if key && (after == "," || after == "}" || after == "=") {
+            let lead = t[parent-1].raw
+            if lead == "=" || lead == "(" || lead == "[" || lead == "," || variable(lead) ||
+               lead == "return" && t[parent].line == t[parent-1].line {
+                shorthand[i] = true
+            } else { names[k].blocked = true }
+        }
+        // Preserve inferred names of anonymous functions and classes.
+        let logical = (after == "|" || after == "&" || after == "?") && t[i+2].raw == after && t[i+3].raw == "="
+        if after == "=" || logical {
+            let rhs = if logical { i+4 } else { i+2 }
+            while rhs < n && t[rhs].raw == "(" && t[t[rhs].pair+1].raw != "=>" { rhs += 1 }
+            if t[rhs].raw == "function" || t[rhs].raw == "class" || t[rhs].raw == "async" ||
+               t[next_token(t,rhs)].raw == "=>" { names[k].blocked = true }
+        }
+        ids[i] = k
+        if names[k].count == 0 { names[k].first = i }
+        names[k].last = i
+        names[k].count += 1
+    }
+    // Share expression tails between nested arrows. Stop early at ambiguous
+    // ASI and ternary boundaries rather than extending a parameter's scope.
+    let tails = Vec.filled<u64>(t.len(),n)
+    let cursor = n
+    while cursor > 1 {
+        cursor -= 1
+        let x = t[cursor].raw
+        let next = next_token(t,cursor)
+        if x == "," || x == ";" || x == ":" || t[cursor].pair > 0 && t[cursor].pair < cursor {
+            tails[cursor] = cursor
+        } else if t[next].line != t[next-1].line { tails[cursor] = next }
+        else { tails[cursor] = tails[next] }
+    }
+    for i in 1..n {
+        let x = t[i].raw
+        let prev = t[i-1].raw
+        if x == "{" {
+            let outer = functions[t[i].parent]
+            if prev == "=>" || classes[i] || classes[t[i].parent] { outer = i }
+            if prev == ")" && t[i-1].pair > 0 {
+                let head = t[i-1].pair-1
+                // An object method can itself be called "if" or "for".
+                // Only hoist through unambiguous control statements.
+                if !control(t[head].raw) || head > 0 && t[head-1].raw != ";" &&
+                   t[head-1].raw != "}" && t[head-1].raw != "else" { outer = i }
+            }
+            functions[i] = outer
+        }
+        if x == "(" && t[i].pair > i && !control(prev) {
+            let body = t[i].pair+1
+            if t[body].raw == "{" && (i < 2 || t[i-2].raw != "." && t[i-2].raw != "#") &&
+               (prev == "catch" || prev == "function" ||
+                i >= 2 && t[i-2].raw == "function" && word(byte(prev,0))) {
+                bind_pattern(t,ids,mut names,i,i,t[body].pair)
+            }
+        }
+        if x == "=>" {
+            let start = if prev == ")" { t[i-1].pair } else { i-1 }
+            let end = i+1
+            if t[end].raw == "{" { end = t[end].pair }
+            else { end = tails[end] }
+            bind_pattern(t,ids,mut names,start,start,end)
+        }
+        if !variable(x) || prev == "#" || classes[t[i].parent] || prev == "." || t[i+1].raw == ":" || t[i+1].raw == "(" { continue }
+        let scope = t[i].parent
+        if scope > 0 && t[scope].raw == "(" && t[scope-1].raw == "for" {
+            let body = t[scope].pair+1
+            if x != "var" && t[body].raw == "{" { bind_pattern(t,ids,mut names,i+1,scope,t[body].pair) }
+            continue
+        }
+        if scope > 0 && t[scope].raw != "{" { continue }
+        if x == "var" { scope = functions[scope] }
+        if x == "let" && (t[i+1].raw == "[" || t[i].line != t[i+1].line) { continue }
+        let end = if scope == 0 { n } else { t[scope].pair }
+        bind_pattern(t,ids,mut names,i+1,scope,end)
+    }
+    let buckets = Vec.filled<u64>(n+1,0)
+    for i in 1..names.len() {
+        if names[i].blocked || !names[i].bound { continue }
+        let count = names[i].count
+        names[i].link = buckets[count]
+        buckets[count] = i
+    }
+    let serial:u64 = 0
+    let count = n
+    while count > 0 {
+        let id = buckets[count]
+        while id > 0 {
+            let alias = short_name(serial)
+            serial += 1
+            while seen.contains_str(alias) || protected_name(alias) { alias = short_name(serial); serial += 1 }
+            names[id].replacement = alias
+            id = names[id].link
+        }
+        count -= 1
+    }
+    let result = Vec.filled<str>(n,"")
+    for i in 1..n {
+        let alias = names[ids[i]].replacement
+        if !alias.is_empty() {
+            result[i] = if shorthand[i] { "${t[i].raw}:${alias}" } else { alias.clone() }
+        }
+    }
+    result
+}

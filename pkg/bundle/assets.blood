@@ -134,12 +134,14 @@ priv fn ext_at(name: str) -> u64 {
     if at == 0 { name.len() } else { at }
 }
 
+/// The extensions of Metro and Expo. An Android app has `.xml` files for its vector images.
 pub fn is_asset_ext(path: str) -> bool {
     let name = std.text.ascii_lower_str(std.path.file_name(path) ?? "")
     let ext = name[ext_at(name)..].clone()
     match ext {
-        ".png" | ".jpg" | ".jpeg" | ".webp" | ".gif" | ".bmp" | ".svg" => true,
-        ".ttf" | ".otf" | ".mp4" | ".mp3" | ".wav" | ".woff" | ".woff2" => true,
+        ".png" | ".jpg" | ".jpeg" | ".webp" | ".gif" | ".bmp" | ".svg" | ".psd" | ".avif" | ".heic" | ".xml" => true,
+        ".ttf" | ".otf" | ".woff" | ".woff2" | ".html" | ".pdf" | ".yaml" | ".yml" | ".zip" | ".db" => true,
+        ".mp4" | ".m4v" | ".mov" | ".mpeg" | ".mpg" | ".webm" | ".mp3" | ".wav" | ".aac" | ".aiff" | ".caf" | ".m4a" => true,
         _ => false,
     }
 }

@@ -108,3 +108,47 @@ test "excessive nesting unwinds without overflowing" {
     for _ in 0..100000 { s.push("[") }
     assert extract(s,"a.js").edges.len() == 1
 }
+/// The requests that may be missing, in their order.
+priv fn optional_in(source: str,name: str) -> str {
+    let out: Vec<str> = []
+    for e in extract(source,name).edges { if e.optional { out.push(e.request.clone()) } }
+    std.text.join(out," ")
+}
+test "a require that a try block runs itself is optional" {
+    assert optional_in("try { require('a') } catch {}","a.js") == "a"
+    assert optional_in("let M;\ntry {\n  // no such package\n  M = require('@x/y').default;\n}\ncatch (e) {\n}\n","a.js") == "@x/y"
+    assert optional_in("function f(){ try { var now = require(`a`) } finally { return now } }","a.js") == "a"
+    assert optional_in("try { if (x) { require('a') } else { require('b') } for (const k of l) { require('c') } switch (x) { case 1: { require('d') } default: { require('e') } } while (x) require('f') } catch {}","a.js") == "a b c d e f"
+    assert optional_in("try { g({a: require('a'), b: [require('b')]}, x ? require('c').d : null, `$${x}$${require('e')}`) } catch {}","a.js") == "a b c e"
+    assert optional_in("try { const f = () => { x() }\n g = () => 1\n M = require('a'); l.map(x => x, require('b')) } catch {}","a.js") == "a b"
+    // What runs in the handler of an inner `try` is still in the outer block.
+    assert optional_in("try { try { x() } catch (e) { require('a') } finally { require('b') } } catch {}","a.js") == "a b"
+    assert optional_in("try { M = require('a') as T } catch {} export const V = <A b={M} />","a.tsx") == "a"
+}
+test "a require outside of a try block or in a function there is not optional" {
+    assert optional_in("require('a'); try {} catch (e) { require('b') } finally { require('c') } require('d')","a.js") == ""
+    for body in [
+        "() => require('a')", "() => { require('a') }", "async x => x || require('a')", "() => ({a: require('a')})",
+        "() =>\n  require('a')", "() => x ?\n require('a') : 1", "() => a.b(require('a'))", "(x = require('a')) => x",
+        "function () { require('a') }", "function (x = require('a')) {}", "function ({x = require('a')}) {}", "function* f() { if (x) { require('a') } }",
+        "class { x = require('a') }", "class A extends B { static x = require('a') }", "class { static { require('a') } }", "class { m() { require('a') } }",
+        "{ m() { require('a') } }", "{ get x() { return require('a') } }", "{ catch(e) { require('a') } }", "{ if(e) { if (e) { require('a') } } }",
+        "{ a: { catch(e) { require('a') } } }", "() => <X y={require('a')} />", "() => <X y={x} z={require('a')} />", "() => `$${x}$${require('a')}`",
+    ] { assert "$body ${optional_in("try { y = $body } catch {}","a.js")}" == "$body " }
+    for body in [
+        "function f(): void { require('a') }", "function f(): {a: number} { require('a') }", "function f(): A | {a: number} { require('a') }",
+        "function f(): Array<{a: number}> { require('a') }", "function f(x = require('a')): {a: number} {}", "switch (x) { case 1: function f(): {a: number} { require('a') } }",
+        "y = (x = require('a')): T => x", "class A { m(): void { require('a') } catch(e): {a: 1} { require('a') } }",
+    ] { assert "$body ${optional_in("try { $body } catch {}","a.ts")}" == "$body " }
+    // Other ways to load do not throw here.
+    assert optional_in("try { import('a'); require.resolveWeak('b'); x.require('c') } catch {}","a.js") == ""
+    assert optional_in("x.try; { require('a') } const o = {try: 1}; { require('b') }","a.js") == ""
+}
+test "a module that the file also needs outside of a try block is not optional" {
+    for other in ["import 'a';", "import {b} from 'a';", "export * from 'a';", "require('a');", "import('a');", "const f = () => require('a');", "try {} catch { require('a') }"] {
+        assert "$other ${optional_in("try { require('a'); require('b') } catch {} $other","a.js")}" == "$other b"
+        assert "$other ${optional_in("$other try { require('a'); require('b') } catch {}","a.js")}" == "$other b"
+    }
+    // Neither needs the module.
+    assert optional_in("import type {T} from 'a'; require.resolveWeak('a'); try { require('a') } catch {} try { require('a') } catch {}","a.ts") == "a a"
+}

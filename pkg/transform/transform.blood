@@ -66,7 +66,8 @@ pub fn transform(source: str, options: TransformOptions) -> TransformOutput fail
     let js = if uses { render(s,t,1,t.len()-8,0,s.len(),options.jsx,0)? } else { s.clone() }
     // Failed JSX probes restore the cursor and discard speculative tokens.
     if uses { t = lex(js,false) }
-    let plain = strip(js,t,0)?
+    let assertions = options.filename.ends_with(".ts") || options.filename.ends_with(".mts") || options.filename.ends_with(".cts")
+    let plain = strip(js,t,0,assertions,assertions || options.filename.ends_with(".tsx"))?
     if plain != js { t = lex(plain,false) }
     if options.dev && options.fast_refresh {
         let refreshed = refresh(plain,t,reset)
