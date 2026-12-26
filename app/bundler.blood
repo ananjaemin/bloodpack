@@ -18,6 +18,14 @@ pub struct BuildOptions {
     pub fast_refresh: bool = false
     pub source_map_url: Option<str> = .None
     pub cache_dir: Option<str> = .None
+    pub minify: bool = false
+    /// Runs the setup of React Native before the entry. An app without React Native has none.
+    pub polyfills: bool = true
+    /// What `process.env.NAME` becomes in the code. `load_env` leaves out names that may be secrets.
+    /// A build adds `NODE_ENV` and `EXPO_OS` when they are missing.
+    pub env_defines: Vec<(str, str)> = []
+    /// Uses all processors. The bundle and its map are the same either way.
+    pub parallel: bool = true
 }
 
 pub struct BuiltBundle {
@@ -32,7 +40,16 @@ pub struct BuiltBundle {
 
 /// Changes whenever `bp_transform` gives other output for the same input, so that old entries on
 /// disk are not used again.
-priv const TRANSFORM_CACHE_VERSION: str = "bp-transform-2"
+priv const TRANSFORM_CACHE_VERSION: str = "bp-transform-4"
+
+// From how many jobs on threads are worth their start.
+priv const PARALLEL_EXTRACTS: u64 = 4
+priv const PARALLEL_TRANSFORMS: u64 = 2
+priv const PARALLEL_MAPS: u64 = 16
+
+/// The scripts that React Native runs before any module, and the module it runs before the entry.
+priv const RN_POLYFILLS: [str; 2] = ["@react-native/js-polyfills/console.js", "@react-native/js-polyfills/error-guard.js"]
+priv const RN_SETUP: str = "react-native/Libraries/Core/InitializeCore"
 
 /// What `asset_module_js` requires. A project without React Native gets `ASSET_REGISTRY_CODE`.
 priv const ASSET_REGISTRY: str = "react-native/Libraries/Image/AssetRegistry"
@@ -66,7 +83,12 @@ priv struct Edge {
 /// What a module asks for: other modules, and directories through `require.context`.
 priv struct Requests {
     edges: Vec<Edge>
-    contexts: Vec<bp_extract.RequireContext>
+    contexts: Vec<ContextCall>
+}
+
+priv struct ContextCall {
+    ctx: bp_extract.RequireContext
+    line: u64
 }
 
 /// The last result for a file. It holds as long as the text and the dependency map are the same.
@@ -82,9 +104,11 @@ pub struct BuildState {
     priv ids: Map<str, u64>
     priv next_id: u64
     priv memo: Map<str, Memo>
+    /// What `memo` was made with, besides the files themselves.
+    priv config: str
 }
 
-pub fn BuildState.new() -> BuildState { BuildState { ids: Map.new(), next_id: 0, memo: Map.new() } }
+pub fn BuildState.new() -> BuildState { BuildState { ids: Map.new(), next_id: 0, memo: Map.new(), config: "" } }
 
 priv fn BuildState.id_of(mut s: BuildState, path: str) -> u64 {
     if s.ids.get_cloned(path) is .Some(id) { return id }
@@ -120,7 +144,7 @@ priv struct Context {
     made: bp_bundle.ContextModule
 }
 
-/// A module on its way into the bundle. `lines` is empty where the code is the source itself.
+/// A module that is in the bundle. `lines` is empty where the code is the source itself.
 priv struct Loaded {
     rel_path: str
     source: str
@@ -155,9 +179,25 @@ priv fn cannot_resolve(opts: BuildOptions, from: str, request: str) -> AppBuildE
     build_error("Cannot resolve '$request' from ${shown(opts.root, from)} (${opts.platform})")
 }
 
-priv fn extract_requests(source: str, path: str) -> Requests {
+/// The line at an offset of the extractor, which counts UTF-16 units.
+priv fn line_at(text: str, offset: u64) -> u64 {
+    let line: u64 = 1
+    let units: u64 = 0
+    for i in 0..text.len() {
+        if units >= offset { break }
+        let c = text.byte(i)
+        if c < 128 || c >= 192 { units += if c >= 240 { 2 } else { 1 } }
+        if c == '\n' { line += 1 }
+    }
+    line
+}
+
+priv fn extract_requests(source: str, path: str, defines: Vec<(str, str)>) -> Requests {
     let edges: Vec<Edge> = []
-    let bp_extract.ExtractResult { edges: found, contexts, .. } = bp_extract.extract(source, path)
+    let text = fold_context_env(source, defines)
+    let bp_extract.ExtractResult { edges: found, contexts: calls, .. } = bp_extract.extract(text, path)
+    let contexts: Vec<ContextCall> = []
+    for ctx in calls { contexts.push(ContextCall { ctx: ctx.clone(), line: line_at(text, ctx.start) }) }
     for edge in found {
         let mode: str = match edge.mode { .Import => "import", .Require => "require" }
         edges.push(Edge { request: edge.request.clone(), mode, weak: edge.weak })
@@ -184,11 +224,11 @@ priv fn resolve_edges(mut session: bp_resolver.Session, opts: BuildOptions, path
 
 /// Gives a slot to each `require.context` call. The directories are read in every build, also for a
 /// module that did not change, because a new file in one of them changes its context.
-priv fn resolve_contexts(opts: BuildOptions, path: str, source: str, found: Vec<bp_extract.RequireContext>,
-                         mut slots: Slots, mut contexts: Map<str, Context>)
+priv fn resolve_contexts(opts: BuildOptions, path: str, found: Vec<ContextCall>, mut slots: Slots, mut contexts: Map<str, Context>)
     needs { std.sys.Fs } fails { AppBuildError }
 {
-    for ctx in found {
+    for call in found {
+        let ctx = call.ctx
         let key = bp_bundle.context_request_key(ctx.directory, ctx.recursive, ctx.pattern, ctx.flags, ctx.mode)
         if slots.find(key).is_some() { continue }
         let dir = bp_resolver.normalize("${std.path.parent(path) ?? "/"}/${ctx.directory}")
@@ -199,10 +239,7 @@ priv fn resolve_contexts(opts: BuildOptions, path: str, source: str, found: Vec<
             flags: ctx.flags.clone(),
             mode: ctx.mode.clone(),
         }, opts.platform) catch {
-            bp_bundle.BundleError { message } => {
-                let line = source[..ctx.start].clone().split("\n").len()
-                fail build_error("${shown(opts.root, path)}:$line: $message")
-            }
+            bp_bundle.BundleError { message } => fail build_error("${shown(opts.root, path)}:${call.line}: $message")
         }
         let target = made.virtual_path.clone()
         slots.add(key, target.clone())
@@ -236,26 +273,49 @@ priv fn is_refreshed(opts: BuildOptions, path: str, is_asset: bool) -> bool {
     opts.fast_refresh && opts.dev && !is_asset && !path.contains("/node_modules/")
 }
 
-/// `bp_transform` for one file, or its result from the disk.
-priv fn transform_cached(opts: BuildOptions, path: str, source: str, dep_map: Vec<(str, u64)>, fast_refresh: bool) -> Result<Transformed, bp_transform.TransformError>
+/// What the result of a transform depends on. The transform reads the extension of the file and
+/// nothing else of its path. `fast_refresh` is the one for this file: the same text in a package and in
+/// the app has two results.
+priv fn cache_key(opts: BuildOptions, path: str, source: str, dep_map: Vec<(str, u64)>, fast_refresh: bool) -> Vec<str> {
+    let names = path.split(".")
+    [TRANSFORM_CACHE_VERSION.clone(), names[names.len() - 1].clone(), source.clone(), opts.platform.clone(), "${opts.dev}",
+        jsx_name(opts.jsx), "$fast_refresh", "${opts.minify}", defines_text(opts.env_defines), deps_key_of(dep_map)]
+}
+
+priv fn jsx_name(jsx: bp_transform.JsxRuntime) -> str { if jsx == .Automatic { "automatic" } else { "classic" } }
+
+priv fn defines_text(defines: Vec<(str, str)>) -> str {
+    let out: str = ""
+    for entry in defines {
+        let (name, value) = entry
+        out.push("${std.json.encode(name)}=${std.json.encode(value)}\n")
+    }
+    out
+}
+
+priv fn read_cached(opts: BuildOptions, path: str, source: str, dep_map: Vec<(str, u64)>, fast_refresh: bool) -> Option<Transformed>
+    needs { std.sys.Fs }
+{
+    let .Some(dir) = opts.cache_dir else { return .None }
+    let bytes = (bp_bundle.DiskCache { dir: dir.clone() }).get(cache_key(opts, path, source, dep_map, fast_refresh))?
+    read_transformed(bytes)
+}
+
+priv fn write_cached(opts: BuildOptions, path: str, source: str, dep_map: Vec<(str, u64)>, fast_refresh: bool, output: Transformed)
     needs { std.sys.Fs, std.sys.Random }
 {
-    let key: Vec<str> = []
-    if opts.cache_dir is .Some(_) {
-        let names = path.split(".")
-        let jsx: str = if opts.jsx == .Automatic { "automatic" } else { "classic" }
-        // The transform reads the extension of the file and nothing else of its path. `fast_refresh` is
-        // the one for this file: the same text in a package and in the app has two results.
-        key = [TRANSFORM_CACHE_VERSION.clone(), names[names.len() - 1].clone(), source.clone(), opts.platform.clone(), "${opts.dev}", jsx, "$fast_refresh", deps_key_of(dep_map)]
-    }
-    if opts.cache_dir is .Some(dir) {
-        if (bp_bundle.DiskCache { dir: dir.clone() }).get(key) is .Some(bytes) {
-            if read_transformed(bytes) is .Some(known) { return .Ok(known.clone()) }
-        }
-    }
+    let .Some(dir) = opts.cache_dir else { return }
+    // A cache that cannot be written only costs time.
+    let _ = try (bp_bundle.DiskCache { dir: dir.clone() }).put(cache_key(opts, path, source, dep_map, fast_refresh), std.json.encode(output))
+}
+
+/// `bp_transform` for one file. It reads nothing else, so it can run on any thread.
+priv fn transform_file(opts: BuildOptions, path: str, source: str, dep_map: Vec<(str, u64)>, fast_refresh: bool) -> Result<Transformed, bp_transform.TransformError> {
     let options = bp_transform.TransformOptions {
         filename: path.clone(),
         platform: opts.platform.clone(),
+        minify: opts.minify,
+        env_defines: opts.env_defines.clone(),
         dev: opts.dev,
         fast_refresh,
         jsx: opts.jsx,
@@ -264,80 +324,64 @@ priv fn transform_cached(opts: BuildOptions, path: str, source: str, dep_map: Ve
         // entry matches no specifier, so the transform reports what the extractor did not see.
         dep_map: if dep_map.is_empty() { [("\0", 0)] } else { dep_map.clone() },
     }
-    let made = (try bp_transform.transform(source, options))?
-    let output = Transformed { code: made.code.clone(), lines: made.orig_lines.clone(), jsx_runtime: !made.synthetic_deps.is_empty() }
-    if opts.cache_dir is .Some(dir) {
-        // A cache that cannot be written only costs time.
-        let _ = try (bp_bundle.DiskCache { dir: dir.clone() }).put(key, std.json.encode(output))
-    }
+    let made = (try bp_transform.transform(fold_context_env(source, opts.env_defines), options))?
+    .Ok(Transformed { code: made.code.clone(), lines: made.orig_lines.clone(), jsx_runtime: !made.synthetic_deps.is_empty() })
+}
+
+/// `transform_file`, or its result from the disk.
+priv fn transform_cached(opts: BuildOptions, path: str, source: str, dep_map: Vec<(str, u64)>, fast_refresh: bool) -> Result<Transformed, bp_transform.TransformError>
+    needs { std.sys.Fs, std.sys.Random }
+{
+    if read_cached(opts, path, source, dep_map, fast_refresh) is .Some(known) { return .Ok(known) }
+    let output = transform_file(opts, path, source, dep_map, fast_refresh)?
+    write_cached(opts, path, source, dep_map, fast_refresh, output)
     .Ok(output)
 }
 
-/// Transforms a module and gives slots to the dependencies that only the transform knows.
-priv fn transform_module(mut session: bp_resolver.Session, opts: BuildOptions, path: str, source: str, mut slots: Slots, fast_refresh: bool) -> Transformed
-    needs { std.sys.Fs, std.sys.Random } fails { AppBuildError }
-{
-    loop {
-        match transform_cached(opts, path, source, slots.dep_map, fast_refresh) {
-            .Ok(output) => return output.clone(),
-            .Err(e) => {
-                let place = "${shown(opts.root, path)}:${e.line}:${e.column}"
-                if !e.message.starts_with(MISSING_DEPENDENCY) { fail build_error("$place: ${e.message}") }
-                let raw: str = e.message[MISSING_DEPENDENCY.len()..].clone()
-                if raw.is_empty() { fail build_error("$place: ${e.message}") }
-                let request: str = raw.clone()
-                let written: str = raw.clone()
-                let first = raw.byte(0)
-                if first == '"' || first == '\'' || first == '`' {
-                    let edges = extract_requests("require($raw)", "missing.js").edges
-                    written = if raw.len() >= 2 { raw[1..raw.len() - 1].clone() } else { "" }
-                    if edges.len() != 1 { fail build_error("$place: ${e.message}") }
-                    request = edges[0].request.clone()
-                }
-                if slots.find(written).is_some() { fail build_error("$place: ${e.message}") }
-                if slots.find(request) is .Some(slot) {
-                    slots.dep_map.push((written, slot))
-                    continue
-                }
-                let mode: str = if request == jsx_runtime_name(opts.dev) { "import" } else { "require" }
-                let .Some(target) = find_target(mut session, opts, path, request, mode) else { fail cannot_resolve(opts, path, request) }
-                slots.add(written, target)
-            }
-        }
-    }
+priv fn transform_failed(opts: BuildOptions, path: str, e: bp_transform.TransformError) -> AppBuildError {
+    build_error("${shown(opts.root, path)}:${e.line}:${e.column}: ${e.message}")
 }
 
-priv fn load_code(mut session: bp_resolver.Session, mut state: BuildState, opts: BuildOptions, path: str, move source: str, is_asset: bool,
-                  mut contexts: Map<str, Context>) -> Loaded
+/// Gives a slot to the dependency that the transform misses in `e`.
+priv fn add_missing(mut session: bp_resolver.Session, opts: BuildOptions, path: str, e: bp_transform.TransformError, mut slots: Slots)
+    needs { std.sys.Fs } fails { AppBuildError }
+{
+    if !e.message.starts_with(MISSING_DEPENDENCY) { fail transform_failed(opts, path, e) }
+    let raw: str = e.message[MISSING_DEPENDENCY.len()..].clone()
+    if raw.is_empty() { fail transform_failed(opts, path, e) }
+    let request: str = raw.clone()
+    let written: str = raw.clone()
+    let first = raw.byte(0)
+    if first == '"' || first == '\'' || first == '`' {
+        let edges = extract_requests("require($raw)", "missing.js", []).edges
+        written = if raw.len() >= 2 { raw[1..raw.len() - 1].clone() } else { "" }
+        if edges.len() != 1 { fail transform_failed(opts, path, e) }
+        request = edges[0].request.clone()
+    }
+    if slots.find(written).is_some() { fail transform_failed(opts, path, e) }
+    if slots.find(request) is .Some(slot) {
+        slots.dep_map.push((written, slot))
+        return
+    }
+    let mode: str = if request == jsx_runtime_name(opts.dev) { "import" } else { "require" }
+    let .Some(target) = find_target(mut session, opts, path, request, mode) else { fail cannot_resolve(opts, path, request) }
+    slots.add(written, target)
+}
+
+/// Goes on from the first result for a module, until every dependency that only the transform knows
+/// has a slot.
+priv fn finish_transform(mut session: bp_resolver.Session, opts: BuildOptions, path: str, source: str, mut slots: Slots, fast_refresh: bool,
+                         move first: Result<Transformed, bp_transform.TransformError>) -> Transformed
     needs { std.sys.Fs, std.sys.Random } fails { AppBuildError }
 {
-    let filename: str = if is_asset { "$path.js" } else { path.clone() }
-    let previous = state.memo.remove(path)
-    let known: Option<Memo> = if previous is .Some(memo) && memo.source == source { previous } else { .None }
-    let requests = if known is .Some(memo) { memo.requests.clone() } else { extract_requests(source, filename) }
-    let slots = resolve_edges(mut session, opts, path, requests.edges, is_asset)?
-    resolve_contexts(opts, path, source, requests.contexts, mut slots, mut contexts)?
-    // Only the transform knows whether a `<` is JSX, so the runtime is a guess that may go again.
-    let guess: Option<u64> = .None
-    if opts.jsx == .Automatic && !is_asset && may_have_jsx(path) && source.contains("<") {
-        let runtime = jsx_runtime_name(opts.dev)
-        if slots.find(runtime).is_none() {
-            if find_target(mut session, opts, path, runtime, "import") is .Some(target) {
-                guess = .Some(slots.targets.len())
-                slots.add(runtime, target.clone())
-            }
+    let made = first
+    loop {
+        match made {
+            .Ok(output) => return output.clone(),
+            .Err(e) => add_missing(mut session, opts, path, e, mut slots)?,
         }
+        made = transform_cached(opts, path, source, slots.dep_map, fast_refresh)
     }
-    let deps_key = deps_key_of(slots.dep_map)
-    let output = if known is .Some(memo) && memo.deps_key == deps_key { memo.output.clone() }
-        else { transform_module(mut session, opts, filename, source, mut slots, is_refreshed(opts, path, is_asset))? }
-    if guess is .Some(slot) && !output.jsx_runtime && slot + 1 == slots.targets.len() { slots.targets.truncate(slot) }
-    // Slots that the transform asked for are not in `deps_key`, so such a module is made again.
-    if deps_key_of(slots.dep_map) == deps_key {
-        state.memo.insert(path.clone(), Memo { source: source.clone(), requests, deps_key, output: output.clone() })
-    }
-    let Transformed { code, lines, .. } = output
-    Loaded { rel_path: shown(opts.root, path), source, code, lines: if is_asset { [] } else { lines }, targets: slots.targets.clone() }
 }
 
 priv fn virtual_code(name: str) -> str {
@@ -347,22 +391,58 @@ priv fn virtual_code(name: str) -> str {
     "throw new Error($message);"
 }
 
-priv fn load_module(mut session: bp_resolver.Session, mut state: BuildState, opts: BuildOptions, path: str,
-                    mut assets: Map<str, bp_bundle.AssetInfo>, mut contexts: Map<str, Context>) -> Loaded
-    needs { std.sys.Fs, std.sys.Random } fails { AppBuildError }
+/// A module of the current wave on its way into the bundle.
+priv struct Item {
+    path: str
+    /// What the extractor and the transform take for its name.
+    filename: str
+    is_asset: bool
+    source: str
+    /// A module without a file has this from the start and skips all steps.
+    made: Option<Loaded>
+    /// The last result, when the text is still the same.
+    known: Option<Memo>
+    requests: Requests
+    slots: Slots
+    /// The slot of the JSX runtime, when it is only a guess.
+    guess: Option<u64>
+    deps_key: str
+    output: Option<Transformed>
+}
+
+priv fn Item.of_file(path: str, filename: str, is_asset: bool, move source: str) -> Item {
+    Item {
+        path: path.clone(), filename: filename.clone(), is_asset, source, made: .None, known: .None,
+        requests: Requests { edges: [], contexts: [] }, slots: Slots { dep_map: [], targets: [] },
+        guess: .None, deps_key: "", output: .None,
+    }
+}
+
+priv fn Item.of_code(path: str, rel_path: str, code: str, move targets: Vec<str>) -> Item {
+    let made = Loaded { rel_path: rel_path.clone(), source: code.clone(), code: code.clone(), lines: [], targets }
+    let item = Item.of_file(path, path, false, "")
+    item.made = .Some(made)
+    item
+}
+
+priv fn read_source(root: str, path: str) -> str needs { std.sys.Fs } fails { AppBuildError } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail build_error("Cannot read ${shown(root, path)}: ${kind.message()}"),
+        std.Malformed { .. } => fail build_error("Cannot read ${shown(root, path)}: it is not UTF-8"),
+    }
+}
+
+priv fn read_item(opts: BuildOptions, path: str, mut assets: Map<str, bp_bundle.AssetInfo>, contexts: Map<str, Context>) -> Item
+    needs { std.sys.Fs } fails { AppBuildError }
 {
     if contexts.get_view(path) is .Some(context) {
         let targets: Vec<str> = []
         // The code has `_dependencyMap[i]` for entry `i`. The path of an image need not exist, because
         // `resolve_asset` finds its densities.
         for entry in context.made.entries { targets.push(entry.abs_path.clone()) }
-        let code = context.made.code.clone()
-        return Loaded { rel_path: context.rel_path.clone(), source: code.clone(), code, lines: [], targets }
+        return Item.of_code(path, context.rel_path, context.made.code, targets)
     }
-    if !path.starts_with("/") {
-        let code = virtual_code(path)
-        return Loaded { rel_path: path.clone(), source: code.clone(), code, lines: [], targets: [] }
-    }
+    if !path.starts_with("/") { return Item.of_code(path, path, virtual_code(path), []) }
     if bp_bundle.is_asset_ext(path) {
         let asset = bp_bundle.resolve_asset(path, opts.root, opts.platform) catch {
             std.sys.IoError { kind, .. } => fail build_error("Cannot read asset ${shown(opts.root, path)}: ${kind.message()}")
@@ -371,68 +451,258 @@ priv fn load_module(mut session: bp_resolver.Session, mut state: BuildState, opt
         // Two densities of one image can be two modules, but they are one asset.
         let label = "${asset.file_system_location}/${asset.name}.${asset.asset_type}"
         if !assets.contains(label) { assets.insert(label, asset) }
-        return load_code(mut session, mut state, opts, path, js, true, mut contexts)?
+        return Item.of_file(path, "$path.js", true, js)
     }
-    let source = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { kind, .. } => fail build_error("Cannot read ${shown(opts.root, path)}: ${kind.message()}"),
-        std.Malformed { .. } => fail build_error("Cannot read ${shown(opts.root, path)}: it is not UTF-8"),
+    Item.of_file(path, path, false, read_source(opts.root, path)?)
+}
+
+/// `f` of each number, in their order. `main` provides `std.tasks.PoolTasks`, which has the threads.
+priv fn map_jobs<U: std.Portable>(jobs: Vec<u64>, parallel: bool, f: |u64| -> U from {}) -> Vec<U> needs { std.tasks.Tasks } {
+    if parallel { return std.tasks.par_map_dynamic(jobs, 1, f) }
+    let out: Vec<U> = Vec.with_capacity(jobs.len())
+    for job in jobs { out.push(f(job)) }
+    out
+}
+
+/// Gives a slot to every dependency that is known before the transform.
+priv fn resolve_item(mut session: bp_resolver.Session, opts: BuildOptions, mut item: Item, mut contexts: Map<str, Context>)
+    needs { std.sys.Fs } fails { AppBuildError }
+{
+    let slots = resolve_edges(mut session, opts, item.path, item.requests.edges, item.is_asset)?
+    resolve_contexts(opts, item.path, item.requests.contexts, mut slots, mut contexts)?
+    // Only the transform knows whether a `<` is JSX, so the runtime is a guess that may go again.
+    if opts.jsx == .Automatic && !item.is_asset && may_have_jsx(item.path) && item.source.contains("<") {
+        let runtime = jsx_runtime_name(opts.dev)
+        if slots.find(runtime).is_none() {
+            if find_target(mut session, opts, item.path, runtime, "import") is .Some(target) {
+                item.guess = .Some(slots.targets.len())
+                slots.add(runtime, target)
+            }
+        }
     }
-    load_code(mut session, mut state, opts, path, source, false, mut contexts)?
+    item.deps_key = deps_key_of(slots.dep_map)
+    item.slots = slots
+}
+
+/// The end of the line for a module that has its code.
+priv fn finish_item(mut state: BuildState, opts: BuildOptions, move item: Item) -> Loaded {
+    let Item { path, is_asset, source, made, requests, slots, guess, deps_key, output, .. } = move item
+    if made is .Some(done) { return done }
+    let Transformed { code, lines, jsx_runtime } = output ?? Transformed { code: "", lines: [], jsx_runtime: false }
+    if guess is .Some(slot) && !jsx_runtime && slot + 1 == slots.targets.len() { slots.targets.truncate(slot) }
+    // Slots that the transform asked for are not in `deps_key`, so such a module is made again.
+    if deps_key_of(slots.dep_map) == deps_key {
+        let kept = Transformed { code: code.clone(), lines: lines.clone(), jsx_runtime }
+        state.memo.insert(path.clone(), Memo { source: source.clone(), requests, deps_key, output: kept })
+    }
+    Loaded { rel_path: shown(opts.root, path), source, code, lines: if is_asset { [] } else { lines }, targets: slots.targets }
+}
+
+/// Loads modules that are not in the bundle yet. The work on the text alone runs on all processors, and
+/// everything else here, in the order of `paths`. When several modules fail, the first one is
+/// reported: each step drops what comes after a failure, and a later step can only fail before it.
+priv fn load_wave(mut session: bp_resolver.Session, mut state: BuildState, opts: BuildOptions, paths: Vec<str>,
+                  mut assets: Map<str, bp_bundle.AssetInfo>, mut contexts: Map<str, Context>) -> Vec<Loaded>
+    needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { AppBuildError }
+{
+    let failure: Option<AppBuildError> = .None
+    let items: Vec<Item> = Vec.with_capacity(paths.len())
+    for path in paths {
+        match try read_item(opts, path, mut assets, contexts) {
+            .Ok(item) => items.push(item),
+            .Err(e) => {
+                failure = .Some(e)
+                break
+            },
+        }
+    }
+
+    let jobs: Vec<u64> = []
+    for i in 0..items.len() {
+        if items[i].made.is_some() { continue }
+        if state.memo.remove(items[i].path) is .Some(memo) && memo.source == items[i].source {
+            items[i].requests = memo.requests.clone()
+            items[i].known = .Some(memo)
+        } else {
+            jobs.push(i)
+        }
+    }
+    let extracted = map_jobs(jobs, opts.parallel && jobs.len() >= PARALLEL_EXTRACTS,
+        |i: u64| -> Requests { extract_requests(items[i].source, items[i].filename, opts.env_defines) })
+    let at: u64 = 0
+    for requests in move extracted {
+        items[jobs[at]].requests = requests
+        at += 1
+    }
+
+    jobs = []
+    for i in 0..items.len() {
+        if items[i].made.is_some() { continue }
+        if (try resolve_item(mut session, opts, mut items[i], mut contexts)) is .Err(e) {
+            failure = .Some(e)
+            items.truncate(i)
+            break
+        }
+        if items[i].known is .Some(memo) && memo.deps_key == items[i].deps_key {
+            items[i].output = .Some(memo.output.clone())
+            continue
+        }
+        let refresh = is_refreshed(opts, items[i].path, items[i].is_asset)
+        items[i].output = read_cached(opts, items[i].filename, items[i].source, items[i].slots.dep_map, refresh)
+        if items[i].output.is_none() { jobs.push(i) }
+    }
+    let transformed = map_jobs(jobs, opts.parallel && jobs.len() >= PARALLEL_TRANSFORMS,
+        |i: u64| -> Result<Transformed, bp_transform.TransformError> {
+            transform_file(opts, items[i].filename, items[i].source, items[i].slots.dep_map, is_refreshed(opts, items[i].path, items[i].is_asset))
+        })
+    at = 0
+    for result in move transformed {
+        let i = jobs[at]
+        at += 1
+        let refresh = is_refreshed(opts, items[i].path, items[i].is_asset)
+        if result is .Ok(output) { write_cached(opts, items[i].filename, items[i].source, items[i].slots.dep_map, refresh, output) }
+        let filename = items[i].filename.clone()
+        let source = items[i].source.clone()
+        items[i].output = .Some(finish_transform(mut session, opts, filename, source, mut items[i].slots, refresh, result)?)
+    }
+    if failure is .Some(e) { fail build_error(e.message) }
+    let loaded: Vec<Loaded> = Vec.with_capacity(items.len())
+    for item in move items { loaded.push(finish_item(mut state, opts, item)) }
+    loaded
+}
+
+/// What React Native runs before the entry.
+priv struct Setup {
+    polyfills: Vec<str>
+    /// The path of `InitializeCore`.
+    module: Option<str>
+}
+
+/// The setup of the React Native in the app. A part that the app does not have is left out.
+priv fn native_setup(mut session: bp_resolver.Session, opts: BuildOptions, entry: str) -> Setup
+    needs { std.sys.Fs, std.sys.Random } fails { AppBuildError }
+{
+    let setup = Setup { polyfills: [], module: .None }
+    if !opts.polyfills { return setup }
+    let manifest: str = "${opts.root}/node_modules/react-native/package.json"
+    if !is_file(manifest) {
+        let .Some(found) = session.resolve(opts.root, entry, "react-native/package.json", opts.platform, "require") else { return setup }
+        manifest = found
+    }
+    // pnpm links the polyfills only for React Native itself, below its real path.
+    let native = (try std.sys.Fs.resolve(manifest)).ok() ?? manifest
+    for name in RN_POLYFILLS {
+        let path: str = "${opts.root}/node_modules/$name"
+        if !is_file(path) {
+            let found = session.resolve(opts.root, entry, name, opts.platform, "require")
+            if found.is_none() { found = session.resolve(opts.root, native, name, opts.platform, "require") }
+            let .Some(other) = found else { continue }
+            if !other.starts_with("/") { continue }
+            path = other
+        }
+        let source = read_source(opts.root, path)?
+        // They have types of Flow.
+        match transform_cached(opts, path, source, [], false) {
+            .Ok(output) => setup.polyfills.push(output.code.clone()),
+            .Err(e) => fail transform_failed(opts, path, e),
+        }
+    }
+    if session.resolve(opts.root, entry, RN_SETUP, opts.platform, "require") is .Some(path) && path.starts_with("/") {
+        setup.module = .Some(path.clone())
+    }
+    setup
+}
+
+/// What the results in `BuildState.memo` depend on. The text of the config files is in the rules.
+priv fn config_of(opts: BuildOptions, tsconfig: Option<bp_resolver.TsconfigPaths>) -> str {
+    let out: str = "${opts.platform} ${opts.dev} ${opts.fast_refresh} ${opts.minify} ${jsx_name(opts.jsx)}\n${defines_text(opts.env_defines)}"
+    let .Some(paths) = tsconfig else { return out }
+    out.push("${std.json.encode(paths.inputs)} ${std.json.encode(paths.base_url)}\n")
+    for rule in paths.rules { out.push("${std.json.encode(rule.prefix)} ${std.json.encode(rule.suffix)} ${rule.has_star} ${std.json.encode(rule.targets)}\n") }
+    out
 }
 
 /// The indexed map. Each module is a section that starts at the line of its code.
-priv fn map_of(spans: Vec<bp_bundle.ModuleSpan>, loaded: Map<u64, Loaded>) -> str {
-    let sections: Vec<bp_sourcemap.IndexSection> = Vec.with_capacity(spans.len())
-    for span in spans {
-        let .Some(m) = loaded.get_view(span.id) else { continue }
-        let map = if m.lines.is_empty() { bp_sourcemap.identity_map(m.rel_path, m.source, span.line_count - 2) }
-            else { bp_sourcemap.line_map(m.rel_path, m.source, m.lines) }
-        sections.push(bp_sourcemap.IndexSection { offset_line: span.start_line + 1, offset_column: 0, map })
-    }
+priv fn map_of(spans: Vec<bp_bundle.ModuleSpan>, loaded: Map<u64, Loaded>, parallel: bool) -> str needs { std.tasks.Tasks } {
+    let jobs: Vec<u64> = Vec.with_capacity(spans.len())
+    for i in 0..spans.len() { if loaded.contains(spans[i].id) { jobs.push(i) } }
+    let sections = map_jobs(jobs, parallel && jobs.len() >= PARALLEL_MAPS, |i: u64| -> bp_sourcemap.IndexSection {
+        let map = if loaded.get_view(spans[i].id) is .Some(m) && !m.lines.is_empty() { bp_sourcemap.line_map(m.rel_path, m.source, m.lines) }
+            else if loaded.get_view(spans[i].id) is .Some(m) { bp_sourcemap.identity_map(m.rel_path, m.source, spans[i].line_count - 2) }
+            else { bp_sourcemap.identity_map("", "", 0) }
+        bp_sourcemap.IndexSection { offset_line: spans[i].start_line + 1, offset_column: 0, map }
+    })
     bp_sourcemap.encode_indexed_map(sections)
 }
 
 /// Bundles an app once. The entry is module 0, and the others are numbered as they are found.
-pub fn build_bundle(opts: BuildOptions) -> BuiltBundle needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { AppBuildError } {
+pub fn build_bundle(opts: BuildOptions) -> BuiltBundle needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { AppBuildError } {
     let state = BuildState.new()
     rebuild_bundle(opts, mut state)?
 }
 
 /// `build_bundle` after an edit. A path keeps its ID for as long as it stays in the bundle. One that
 /// comes back later gets a new ID, because a running app still has the old module under the old one.
-pub fn rebuild_bundle(opts: BuildOptions, mut state: BuildState) -> BuiltBundle needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { AppBuildError } {
+pub fn rebuild_bundle(given: BuildOptions, mut state: BuildState) -> BuiltBundle needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { AppBuildError } {
+    let opts = BuildOptions { env_defines: with_build_env(given.env_defines, given.platform, given.dev), ..given.clone() }
     let session = bp_resolver.Session.new(.None, false)
     // The resolver answers with real paths, so an import of the entry has to find the same one.
     let entry = std.sys.Fs.resolve(opts.entry_abs) catch {
         std.sys.IoError { kind, .. } => fail build_error("Cannot read entry ${opts.entry_rel}: ${kind.message()}")
     }
+    let tsconfig = bp_resolver.load_tsconfig_paths(opts.root)
+    let config = config_of(opts, tsconfig)
+    if state.config != config {
+        state.memo = Map.new()
+        state.config = config
+    }
+    session.set_tsconfig(tsconfig)
     let entry_id = state.id_of(entry)
-    let queue: Vec<str> = [entry.clone()]
+    let wave: Vec<str> = [entry.clone()]
     let seen: Set<str> = Set.new()
-    let _ = seen.insert(entry)
+    let _ = seen.insert(entry.clone())
+    let setup = native_setup(mut session, opts, entry)?
+    let run_before_entry: Vec<u64> = []
+    if setup.module is .Some(path) && seen.insert(path.clone()) {
+        run_before_entry.push(state.id_of(path))
+        wave.push(path.clone())
+    }
     let assets: Map<str, bp_bundle.AssetInfo> = Map.new()
     let contexts: Map<str, Context> = Map.new()
     let loaded: Map<u64, Loaded> = Map.new()
     let modules: Vec<bp_bundle.BundleModule> = []
-    let at: u64 = 0
-    while at < queue.len() {
-        let path = queue[at].clone()
-        at += 1
-        let id = state.id_of(path)
-        let m = load_module(mut session, mut state, opts, path, mut assets, mut contexts)?
-        let dep_ids: Vec<u64> = []
-        for target in m.targets {
-            if seen.insert(target.clone()) { queue.push(target.clone()) }
-            dep_ids.push(state.id_of(target))
+    // Breadth first, one distance from the entry at a time.
+    while !wave.is_empty() {
+        let next: Vec<str> = []
+        let at: u64 = 0
+        for m in move load_wave(mut session, mut state, opts, wave, mut assets, mut contexts)? {
+            let id = state.id_of(wave[at])
+            at += 1
+            let dep_ids: Vec<u64> = []
+            // A production build drops dead branches, and what only they import. Only a file has lines:
+            // the code of the other modules did not go through the transform.
+            let prunes = !opts.dev && !m.lines.is_empty()
+            for i in 0..m.targets.len() {
+                let target = m.targets[i]
+                if prunes && !m.code.contains("_dependencyMap[$i]") {
+                    // Nothing reads this slot. It keeps the others in their places.
+                    dep_ids.push(0)
+                    continue
+                }
+                if seen.insert(target.clone()) { next.push(target.clone()) }
+                dep_ids.push(state.id_of(target))
+            }
+            modules.push(bp_bundle.BundleModule { id, rel_path: m.rel_path.clone(), code: m.code.clone(), dep_ids })
+            loaded.insert(id, m)
         }
-        modules.push(bp_bundle.BundleModule { id, rel_path: m.rel_path.clone(), code: m.code.clone(), dep_ids })
-        loaded.insert(id, m)
+        wave = next
     }
     drain_warnings(mut session)
     let assembled = bp_bundle.assemble_bundle(modules, entry_id, bp_bundle.BundleOptions {
         dev: opts.dev,
         source_map_url: opts.source_map_url.clone(),
-        polyfills: [],
+        polyfills: setup.polyfills,
+        run_before_entry,
     }) catch { bp_bundle.BundleError { message } => fail build_error(message) }
     state.ids.retain { path, _id => seen.contains(path) }
     state.memo.retain { path, _memo => seen.contains(path) }
@@ -441,7 +711,7 @@ pub fn rebuild_bundle(opts: BuildOptions, mut state: BuildState) -> BuiltBundle 
     assets.for_each { _label, asset => found.push(asset.clone()) }
     BuiltBundle {
         code,
-        source_map: map_of(spans, loaded),
+        source_map: map_of(spans, loaded, opts.parallel),
         inverse_json,
         assets: found,
         module_count: modules.len(),

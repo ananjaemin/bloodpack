@@ -28,6 +28,7 @@ priv fn parse_type(t:Vec<Token>,start:u64,depth:u64) -> u64 {
               t[i].raw == "|" || t[i].raw == "&" || t[i].raw == "unique" || t[i].raw == "asserts" ||
               t[i].raw == "infer" || t[i].raw == "new" || t[i].raw == "abstract" || t[i].raw == "-" { i += 1 }
         if t[i].raw == "<" { i = angles(t,i) }
+        if t[i].raw == "implies" && t[i+2].raw == "is" { i += 1 }
         let p = t[i].raw
         if !word(byte(p,0)) && p != "{" && p != "(" && p != "[" && !literal(p) { return start }
         i = next_token(t,i)
@@ -35,7 +36,9 @@ priv fn parse_type(t:Vec<Token>,start:u64,depth:u64) -> u64 {
             while t[i].raw == "{" { i = next_token(t,i) }
             if t[i].raw == "template" { i += 1 }
         }
-        if p == "import" && t[i].raw == "(" { i = next_token(t,i) }
+        if p == "interface" && t[i].raw == "{" { i = next_token(t,i) }
+        if p == "component" && t[i].raw == "<" { i = angles(t,i) }
+        if (p == "import" || p == "component") && t[i].raw == "(" { i = next_token(t,i) }
         if p == "(" && t[i].raw == "=>" { return parse_type(t,i+1,depth+1) }
         loop {
             if t[i].raw == "." && word(byte(t[i+1].raw,0)) { i += 2 }
@@ -61,11 +64,12 @@ priv fn ternary(t:Vec<Token>,i:u64) -> bool {
     let nested:u64 = 0
     while j > t[i].parent+1 {
         j -= 1
+        if t[j].raw == "}" && t[j].pair > 0 && t[t[j].pair-1].raw == ")" && t[j+1].raw != ":" { break }
         if t[j].pair > 0 && t[j].pair < j { j = t[j].pair; continue }
         let p = t[j].raw
-        if p == ";" || p == "," || p == "=>" || p == "{" { break }
+        if p == ";" || p == "," || p == "{" { break }
         if p == ":" { nested += 1 }
-        if p == "?" && t[j+1].raw != "." && t[j+1].raw != "?" && t[j-1].raw != "?" && t[j+1].raw != ":" {
+        if p == "?" && !optional_chain(t,j) && t[j+1].raw != "?" && t[j-1].raw != "?" && t[j-1].raw != ":" && t[j+1].raw != ":" {
             if nested == 0 { return true }
             nested -= 1
         }
@@ -79,20 +83,46 @@ priv fn class_body(t:Vec<Token>,a:u64) -> bool {
         j -= 1
         let p = t[j].raw
         if p == "class" { return true }
+        if p == ">" {
+            let k = j
+            while k > 1 && j-k < 128 {
+                k -= 1
+                if t[k].raw == "<" && angles(t,k) == j+1 { j = k; break }
+            }
+        }
         if p == ";" || p == "{" || p == "}" || p == "=" || p == ")" { break }
     }
     false
 }
+priv fn return_end(t:Vec<Token>,i:u64) -> u64 {
+    let start = i+1
+    while t[start].raw == "?" { start += 1 }
+    let end = type_end(t,i+1)
+    // A parenthesized union may be the whole return annotation of an arrow.
+    if t[start].raw == "(" && t[next_token(t,start)].raw == "=>" && t[end].raw != "{" && t[end].raw != "=>" {
+        return next_token(t,start)
+    }
+    if t[end].raw == "=>" {
+        let result = type_end(t,end+1)
+        if t[result].raw == "{" { return result }
+    }
+    end
+}
 priv fn annotation(t:Vec<Token>,i:u64) -> bool {
     let a = t[i].parent
     let prev = t[i-1].raw
+    if prev == ")" {
+        let end = return_end(t,i)
+        if t[end].raw == "{" || t[end].raw == "=>" && t[i-1].pair > 0 && t[t[i-1].pair-1].raw == "?" && t[i+1].raw != "(" { return true }
+    }
     if t[i].raw == ":" && ternary(t,i) { return false }
+    if t[a].raw == "(" && t[i].raw == ":" && t[t[a].pair+1].raw != "=>" && type_end(t,i+1) == t[a].pair { return true }
     if prev == "]" || prev == "}" {
         let open = t[i-1].pair
-        if open > 0 && (variable(t[open-1].raw) || t[open-1].raw == "," || t[open-1].raw == "(") { return true }
+        if open > 0 && (variable(t[open-1].raw) || t[t[open].parent].raw == "(" && (t[open-1].raw == "," || t[open-1].raw == "(" || t[open-1].raw == "as")) { return true }
     }
     if prev == ")" {
-        let j = type_end(t,i+1)
+        let j = return_end(t,i)
         return t[j].raw == "{" || t[j].raw == "=>" || t[j].raw == "%"
     }
     if !word(byte(prev,0)) && prev != "]" && prev != "}" { return false }
@@ -110,7 +140,7 @@ priv fn annotation(t:Vec<Token>,i:u64) -> bool {
     if t[a].raw != "(" { return false }
     let end = t[a].pair
     let after = t[end+1].raw
-    if after != "=>" && after != "{" && after != ":" && t[a-1].raw != "function" && !expression_start(t[a-1].raw) { return false }
+    if after != "=>" && after != "renders" && after != "{" && after != ":" && t[a-1].raw != "function" && !expression_start(t[a-1].raw) { return false }
     let k = i-1
     while k > a+1 {
         k -= 1
@@ -127,6 +157,7 @@ priv fn declaration_end(t:Vec<Token>,start:u64) -> u64 {
     let body = false
     while i < t.len()-8 {
         let p = t[i].raw
+        if p == "<" && angles(t,i) > i { i = angles(t,i); continue }
         if p == ";" { return i+1 }
         if t[start].raw == "import" && literal(p) { return semi(t,i+1) }
         if p == "=" && !body && (t[start].raw == "type" || t[start].raw == "opaque" || t[start].raw == "export" && (t[start+1].raw == "type" || t[start+1].raw == "opaque")) {
@@ -167,7 +198,7 @@ priv fn signature(t:Vec<Token>,i:u64) -> u64 {
     if t[j].raw == "function" { j += 1 }
     else if !class_body(t,t[i].parent) || !(t[i-1].raw == "{" || t[i-1].raw == ";" || t[i-1].raw == "}") { return i }
     while modifier(t[j].raw) || t[j].raw == "static" { j += 1 }
-    if t[j].raw == "[" && t[next_token(t,j)].raw == ":" { return semi(t,type_end(t,next_token(t,j)+1)) }
+    if t[j].raw == "[" && t[j+2].raw == ":" && t[next_token(t,j)].raw == ":" { return semi(t,type_end(t,next_token(t,j)+1)) }
     if word(byte(t[j].raw,0)) { j += 1 }
     if t[j].raw == "?" { j += 1 }
     if t[j].raw == "<" { j = angles(t,j) }
@@ -180,6 +211,21 @@ priv fn signature(t:Vec<Token>,i:u64) -> u64 {
     if t[j].raw == ";" { return j+1 }
     i
 }
+priv fn member_start(t:Vec<Token>,i:u64) -> bool {
+    let prev = t[i-1].raw
+    if prev == "{" || prev == ";" { return true }
+    if prev == "static" { return i >= 2 && (t[i-2].raw == "{" || t[i-2].raw == ";" || t[i-2].raw == "}") }
+    if prev == "}" && t[i-1].pair > 0 && t[t[i-1].pair-1].raw == ")" { return true }
+    if t[i].line == t[i-1].line || expression_start(prev) { return false }
+    let j = i
+    while j > t[i].parent+1 {
+        j -= 1
+        if t[j].raw == ";" { break }
+        if t[j].raw == "=" || t[j].raw == "?" { return false }
+        if t[j].pair > 0 && t[j].pair < j { j = t[j].pair }
+    }
+    true
+}
 priv fn erase_end(t:Vec<Token>,i:u64) -> u64 {
     let p = t[i].raw
     let n = t[i+1].raw
@@ -188,6 +234,9 @@ priv fn erase_end(t:Vec<Token>,i:u64) -> u64 {
     let parent = t[i].parent
     if parent > 0 && t[parent].raw == "{" && (t[parent-1].raw == "import" || t[parent-1].raw == "export" ||
         parent >= 3 && t[parent-1].raw == "," && t[parent-3].raw == "import") { return i }
+    if (p == "+" || p == "-") && class_body(t,parent) && member_start(t,i) &&
+       word(byte(n,0)) &&
+       (t[i+2].raw == ":" || t[i+2].raw == "?" && t[i+3].raw == ":") { return i+1 }
     let sig = signature(t,i)
     if sig > i { return sig }
     if p == "export" && n == "default" && (t[i+2].raw == "interface" || t[i+2].raw == "type") { return declaration_end(t,i+2) }
@@ -217,9 +266,14 @@ priv fn erase_end(t:Vec<Token>,i:u64) -> u64 {
        (p == "type" || p == "interface" || p == "declare" || p == "opaque") && word(byte(n,0)) && (i == 1 || prev == ";" || prev == "}" || prev == "{" || t[i-1].line < t[i].line) {
         return declaration_end(t,i)
     }
-    if p == ":" && annotation(t,i) { return type_end(t,i+1) }
+    if p == ":" && annotation(t,i) {
+        if prev == ")" { return return_end(t,i) }
+        let end = type_end(t,i+1)
+        if prev != ")" && t[end].raw == "=>" { return type_end(t,end+1) }
+        return end
+    }
     if (p == "?" || p == "!") && n == ":" && annotation(t,i) { return type_end(t,i+2) }
-    if (p == "as" || p == "satisfies") && (value_end(t,i-1) || prev == "}") && n != ":" && n != "=" { return type_end(t,i+1) }
+    if (p == "as" || p == "satisfies") && (value_end(t,i-1) || prev == "}" || i >= 2 && t[i-2].raw == "." && word(byte(prev,0))) && n != ":" && n != "=" { return type_end(t,i+1) }
     if p == "!" && n != "=" && t[i].line == t[i-1].line && value_end(t,i-1) {
         let j = i+1
         while t[j].raw == "!" && t[j+1].raw != "=" && t[j].line == t[i].line { j += 1 }
@@ -242,22 +296,28 @@ priv fn erase_end(t:Vec<Token>,i:u64) -> u64 {
 priv fn enum_code(s:str,t:Vec<Token>,i:u64) -> str {
     let id = t[i+1].raw
     let out = "var $id; (function($id){"
-    let j = i+3
-    let end = t[i+2].pair
+    let open = if t[i+2].raw == "of" { i+4 } else { i+2 }
+    let j = open+1
+    let end = t[open].pair
     let value = "0"
     let keys = Vec.new<str>()
     let at = t[i].start
     while j < end {
         pad(mut out,s[at..t[j].start],false)
         let member = t[j].raw
+        if member == "..." { break }
         let key = std.json.encode(member)
+        if open == i+4 {
+            if t[i+3].raw == "string" { value = key.clone() }
+            if t[i+3].raw == "symbol" { value = "Symbol($key)" }
+        }
         j += 1
         if t[j].raw == "=" && j+1 < end {
             j += 1
             let start = t[j].start
             pad(mut out,s[t[j-2].end..start],false)
             value = ""
-            while j < end && !(t[j].raw == "," && t[j].parent == i+2) {
+            while j < end && !(t[j].raw == "," && t[j].parent == open) {
                 if t[j-1].raw != "." && t[j+1].raw != ":" {
                     for earlier in keys {
                         if earlier == t[j].raw {
@@ -273,7 +333,7 @@ priv fn enum_code(s:str,t:Vec<Token>,i:u64) -> str {
         }
         keys.push(member.clone())
         at = t[j-1].end
-        if literal(value) { out.push("$id[$key]=$value;") }
+        if open == i+4 || literal(value) { out.push("$id[$key]=$value;") }
         else { out.push("$id[$id[$key]=$value]=$key;") }
         value = "$id[$key]+1"
         if t[j].raw == "," { j += 1 }
@@ -306,12 +366,50 @@ priv fn strip(s:str,t:Vec<Token>,depth:u64) -> str fails { TransformError } {
     while i < t.len()-8 {
         let p = t[i].raw
         let n = t[i+1].raw
-        let j = erase_end(t,i)
+        let alias = p == "as" && inserts[t[i].parent] == "{" && (n == "{" || n == "[" || t[i+2].raw == ":" || t[i+2].raw == "?")
+        let j = if alias { i+1 } else { erase_end(t,i) }
         let replacement = ""
-        if j > i { pad(mut replacement,s[t[i].start..t[j-1].end],true) }
-        else if p == "enum" && t[i+2].raw == "{" {
-            j = t[i+2].pair+1
+        if p == ")" && n == ":" && annotation(t,i+1) && t[return_end(t,i+1)].raw == "=>" && t[return_end(t,i+1)].line > t[i].line {
+            j = return_end(t,i+1)+1
+            pad(mut replacement,s[t[i].start..t[j-1].end],false)
+            replacement.push(")=>")
+        } else if alias { replacement = ":" }
+        else if j > i { pad(mut replacement,s[t[i].start..t[j-1].end],true) }
+        else if p == "match" && n == "(" && t[i-1].raw != "." && t[next_token(t,i+1)].raw == "{" {
+            let body = next_token(t,i+1)
+            let code = flow_match(s,t,i,body)
+            if !code.is_empty() {
+                replacement = strip(code,lex(code,false),depth+1)?
+                j = t[body].pair+1
+            }
+        } else if (p == "component" || p == "hook") && word(byte(n,0)) && t[i].line == t[i+1].line &&
+                (i == 1 || t[i-1].raw == "export" || t[i-1].raw == "default" || t[i-1].raw == ";" ||
+                 t[i-1].raw == "{" || t[i-1].raw == "}" || t[i-1].line < t[i].line && value_end(t,i-1)) &&
+                (t[i+2].raw == "(" || t[i+2].raw == "<") {
+            let open = if t[i+2].raw == "<" { angles(t,i+2) } else { i+2 }
+            if t[open].raw == "(" && t[open].pair > open {
+                replacement = "function"
+                j = i+1
+                if p == "component" && t[open].pair > open+1 {
+                    inserts[open] = "{"
+                    inserts[t[open].pair] = "}"
+                }
+            }
+        } else if p == "renders" && t[i-1].raw == ")" {
+            let end = type_end(t,if n == "*" { i+2 } else { i+1 })
+            if t[end].raw == "{" {
+                j = end
+                pad(mut replacement,s[t[i].start..t[j-1].end],true)
+            }
+        } else if p == "enum" && (t[i+2].raw == "{" || t[i+2].raw == "of" && t[i+4].raw == "{") {
+            j = if t[i+2].raw == "of" { t[i+4].pair+1 } else { t[i+2].pair+1 }
             replacement = enum_code(s,t,i)
+            if i >= 3 && t[i-2].raw == "export" && t[i-1].raw == "default" {
+                out.push(s[at..t[i-2].start])
+                pad(mut out,s[t[i-2].start..t[i].start],false)
+                at = t[i].start
+                replacement.push(" export default $n;")
+            }
         } else if p == "namespace" && t[i+2].raw == "{" {
             let end = t[i+2].pair
             let inner = s[t[i+2].end..t[end].start].clone()
@@ -341,9 +439,14 @@ priv fn strip(s:str,t:Vec<Token>,depth:u64) -> str fails { TransformError } {
             }
         }
         if !inserts[i].is_empty() {
-            out.push(s[at..t[i].end])
-            if p == ")" { out.push(";") }
-            out.push(inserts[i])
+            if inserts[i] == "}" {
+                out.push(s[at..t[i].start])
+                out.push("})")
+            } else {
+                out.push(s[at..t[i].end])
+                if p == ")" { out.push(";") }
+                out.push(inserts[i])
+            }
             at = t[i].end
         }
         if j <= i { i += 1; continue }
@@ -354,4 +457,55 @@ priv fn strip(s:str,t:Vec<Token>,depth:u64) -> str fails { TransformError } {
     }
     out.push(s[at..s.len()])
     out
+}
+
+// A switch evaluates the subject once. Statement arms keep their enclosing
+// function's return target; expression arms return from a lexical arrow.
+priv fn flow_match(s:str,t:Vec<Token>,i:u64,body:u64) -> str {
+    let end = t[body].pair
+    let k = body+1
+    if k >= end { return "" }
+    let out = "switch"
+    out.push(s[t[i].end..t[body].end])
+    let at = t[body].end
+    let expression = false
+    while k < end {
+        if t[k].raw == "|" { k += 1 }
+        loop {
+            if k >= end { return "" }
+            pad(mut out,s[at..t[k].start],false)
+            if t[k].raw == "_" { out.push("default") }
+            else {
+                let start = k
+                while t[k+1].raw == "." && k+2 < end { k += 2 }
+                out.push("case ")
+                out.push(s[t[start].start..t[k].end])
+            }
+            at = t[k].end
+            out.push(":")
+            k += 1
+            if t[k].raw != "|" { break }
+            k += 1
+        }
+        if t[k].raw != "=>" || k+1 >= end { return "" }
+        k += 1
+        pad(mut out,s[at..t[k].start],false)
+        let start = k
+        if t[k].raw == "{" {
+            k = next_token(t,k)
+            out.push(s[t[start].start..t[k-1].end])
+            out.push("break;")
+        } else {
+            expression = true
+            while k < end && t[k].raw != "," { k = next_token(t,k) }
+            out.push("return (")
+            out.push(s[t[start].start..t[k-1].end])
+            out.push(");")
+        }
+        at = t[k-1].end
+        if t[k].raw == "," { k += 1 }
+    }
+    pad(mut out,s[at..t[end].start],false)
+    out.push("}")
+    if expression { "(()=>{$out})()" } else { out }
 }

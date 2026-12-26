@@ -1263,3 +1263,312 @@ test "modified modules for React Native go through __accept" {
     assert metro_modules_json("[[7,$code]]") is .Some(got) && got.contains(code)
     assert rn_modified_json("[[7,\"x\"]]", "") is .Some(got) && got.contains("[7,\"x\"]")
 }
+
+// Bundles built on demand.
+
+priv fn start_on_demand() -> HmrServer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/app")?
+    HmrServer.bind(ServerConfig { port: 0, project_root: "/app", on_demand: true })?
+}
+
+/// Sends a `GET` and lets the server read it.
+priv fn ask(mut s: HmrServer, target: str) -> i32
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let fd = dial(s.bound_port())?
+    let request = request_line(s, "GET $target", "")
+    send_all(mut s, fd, request)?
+    settle(mut s)?
+    fd
+}
+
+/// Reads until the server ends the stream.
+priv fn answer_of(mut s: HmrServer, fd: i32) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    let ended = false
+    for _ in 0..TURNS {
+        if !pump(mut s, fd, mut got)? {
+            ended = true
+            break
+        }
+    }
+    assert ended
+    hang_up(fd)
+    text_of(got.view_of())
+}
+
+/// Nothing has arrived, and the connection is open.
+priv fn expect_silence(mut s: HmrServer, fd: i32)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    assert pump(mut s, fd, mut got)?
+    assert got.len() == 0
+}
+
+priv fn expect_builds(mut s: HmrServer, want: Vec<str>) {
+    let builds = s.take_pending_builds()
+    assert builds.len() == want.len()
+    for i in 0..builds.len() { assert route_key(builds[i].platform, builds[i].entry) == want[i] }
+    assert s.take_pending_builds().is_empty()
+}
+
+test "live on demand, two platforms each get their own bundle" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Clock.Live } {
+        let s = start_on_demand()?
+        let ios = ask(mut s, "/index.bundle?platform=ios")?
+        let android = ask(mut s, "/index.bundle?platform=android")?
+        let twin = ask(mut s, "/index.bundle?platform=ios&dev=true")?
+        expect_silence(mut s, ios)?
+        expect_silence(mut s, android)?
+        expect_builds(mut s, ["ios:index.js", "android:index.js"])
+        // This one comes while the build runs, whose end answers it too.
+        let late = ask(mut s, "/index.bundle?platform=ios")?
+        expect_silence(mut s, late)?
+        expect_builds(mut s, [])
+        s.store.set_bundle("ios", "index.js", "var os = 'ios'", "", "1")
+        s.flush_waiting("ios", "index.js")
+        assert s.take_pending_builds().is_empty()
+        for fd in [ios, twin, late] {
+            let answer = answer_of(mut s, fd)?
+            assert answer.starts_with("HTTP/1.1 200 OK\r\n")
+            assert answer.ends_with("\r\n\r\nvar os = 'ios'")
+        }
+        expect_silence(mut s, android)?
+        s.store.set_bundle("android", "index.js", "var os = 'android'", "", "1")
+        s.flush_waiting("android", "index.js")
+        let answer = answer_of(mut s, android)?
+        assert answer.starts_with("HTTP/1.1 200 OK\r\n")
+        assert answer.ends_with("\r\n\r\nvar os = 'android'")
+        // A stored bundle is served at once.
+        assert fetch(mut s, "/index.bundle?platform=ios")?.ends_with("var os = 'ios'")
+        assert s.take_pending_builds().is_empty()
+        settle(mut s)?
+        assert s.client_count() == 0
+        s.close()
+    }
+}
+
+test "live on demand, a map waits for its build" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Clock.Live } {
+        let s = start_on_demand()?
+        let map = ask(mut s, "/index.map?platform=android")?
+        let stale = ask(mut s, "/index.map?platform=android&revision=0")?
+        expect_silence(mut s, map)?
+        expect_builds(mut s, ["android:index.js"])
+        s.store.set_bundle("android", "index.js", "v1", "{\"version\":3}", "1")
+        s.flush_waiting("android", "index.js")
+        let answer = answer_of(mut s, map)?
+        assert answer.starts_with("HTTP/1.1 200 OK\r\n")
+        assert answer.ends_with("\r\n\r\n{\"version\":3}")
+        assert answer_of(mut s, stale)?.starts_with("HTTP/1.1 404 ")
+        s.close()
+    }
+}
+
+test "live on demand, a failed build reaches everyone who waits" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Clock.Live } {
+        let s = start_on_demand()?
+        let bundle = ask(mut s, "/index.bundle?platform=android")?
+        let map = ask(mut s, "/index.map?platform=android")?
+        let c = Client { got: std.bytes.Bytes.new() }
+        let hot = open_socket(mut s, mut c, "/hot", false)?
+        rn_send(mut s, hot, register("http://10.0.2.2:8081/index.bundle?platform=android"))?
+        settle(mut s)?
+        expect_builds(mut s, ["android:index.js"])
+        let _ = s.publish_error("android", "index.js", "TransformError", "boom")
+        s.flush_waiting("android", "index.js")
+        for fd in [bundle, map] {
+            let answer = answer_of(mut s, fd)?
+            assert answer.starts_with("HTTP/1.1 500 Internal Server Error\r\n")
+            assert answer.contains("Content-Type: application/json; charset=utf-8\r\n")
+            assert answer.ends_with("{\"type\":\"TransformError\",\"message\":\"boom\",\"errors\":[]}")
+        }
+        expect_exact(mut s, hot, mut c, bundle_registered_json())?
+        expect_exact(mut s, hot, mut c, error_json("TransformError", "boom"))?
+        // The error came once, and the fix reaches the client.
+        settle(mut s)?
+        assert s.clear_error("android", "index.js") == 1
+        expect_exact(mut s, hot, mut c, update_start_json(false))?
+        // A build that stores nothing ends the wait as well.
+        let gone = ask(mut s, "/gone.bundle?platform=ios")?
+        rn_send(mut s, hot, register("http://localhost:8081/gone.bundle?platform=ios"))?
+        settle(mut s)?
+        expect_builds(mut s, ["ios:gone.js"])
+        s.flush_waiting("ios", "gone.js")
+        assert answer_of(mut s, gone)?.starts_with("HTTP/1.1 404 ")
+        expect_exact(mut s, hot, mut c, update_json("", "[]", "[]", "[]"))?
+        expect_exact(mut s, hot, mut c, update_done_json())?
+        expect_exact(mut s, hot, mut c, error_json("GraphNotFoundError", "The bundle for gone.js (ios) was not found"))?
+        hang_up(hot)
+        s.close()
+    }
+}
+
+test "live on demand, React Native registers a bundle before its build" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Clock.Live } {
+        let s = start_on_demand()?
+        s.store.set_bundle("ios", "index.js", "v1", "", "1")
+        let _ = s.publish_error("ios", "index.js", "TransformError", "boom")
+        let c = Client { got: std.bytes.Bytes.new() }
+        let fd = open_socket(mut s, mut c, "/hot", false)?
+        let url = "http://localhost:8081/index.bundle?platform=android"
+        rn_send(mut s, fd, "{\"type\":\"register-entrypoints\",\"entryPoints\":[\"http://localhost:8081/index.bundle?platform=ios\",\"$url\"]}")?
+        // Asking twice waits once.
+        rn_send(mut s, fd, register(url))?
+        expect_exact(mut s, fd, mut c, bundle_registered_json())?
+        expect_exact(mut s, fd, mut c, error_json("TransformError", "boom"))?
+        settle(mut s)?
+        assert c.got.len() == 0
+        expect_builds(mut s, ["android:index.js"])
+        s.store.set_bundle("android", "index.js", "v1", "", "1")
+        s.flush_waiting("android", "index.js")
+        s.flush_waiting("android", "index.js")
+        expect_registered(mut s, fd, mut c)?
+        // `update-start` hid the error of the other bundle.
+        expect_exact(mut s, fd, mut c, error_json("TransformError", "boom"))?
+        assert s.publish_update("android", "index.js", "1", "2", "", "", "") == 1
+        expect_exact(mut s, fd, mut c, update_start_json(false))?
+        hang_up(fd)
+        s.close()
+    }
+}
+
+test "live on demand, the queue and the bundles of one client are bounded" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Clock.Live } {
+        let s = start_on_demand()?
+        let c = Client { got: std.bytes.Bytes.new() }
+        let fd = open_socket(mut s, mut c, "/hot", false)?
+        rn_send(mut s, fd, register_range(0, 16))?
+        rn_send(mut s, fd, register_range(16, 32))?
+        settle(mut s)?
+        assert c.got.len() == 0
+        // The queue is full: what is in it can be awaited, anything else is not there.
+        assert fetch(mut s, "/more.bundle?platform=ios")?.starts_with("HTTP/1.1 404 ")
+        let known = ask(mut s, "/m0.bundle?platform=ios")?
+        expect_silence(mut s, known)?
+        rn_send(mut s, fd, register("http://localhost:8081/more.bundle?platform=ios"))?
+        expect_text(mut s, fd, mut c, "GraphNotFoundError")?
+        assert s.take_pending_builds().len() == 32
+        rn_send(mut s, fd, register_range(32, 48))?
+        rn_send(mut s, fd, register_range(48, 64))?
+        settle(mut s)?
+        assert s.take_pending_builds().len() == 32
+        // Awaited bundles count as followed ones.
+        rn_send(mut s, fd, register_range(64, 65))?
+        let refused = next_frame(mut s, fd, mut c)?
+        let status: [u8; 2] = [0x03, 0xf0]
+        assert refused.first == 136 && std.bytes.eq(refused.bytes, status)
+        assert s.take_pending_builds().is_empty()
+        hang_up(known)
+        hang_up(fd)
+        s.close()
+    }
+}
+
+test "live on demand, a client that stops sending still gets a large bundle" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Clock.Live } {
+        let s = start_on_demand()?
+        let raw = ask(mut s, "/index.bundle?platform=ios")?
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.shutdown_write(fd) ?? ()
+        let _ = std.os.into_raw(move fd)
+        settle(mut s)?
+        // The ended input must not wake the server again and again.
+        assert s.step(1)? == 0
+        assert s.client_count() == 1
+        s.store.set_bundle("ios", "index.js", std.text.repeat("y", 6_000_000), "", "1")
+        s.flush_waiting("ios", "index.js")
+        assert answer_of(mut s, raw)?.len() > 6_000_000
+        settle(mut s)?
+        assert s.client_count() == 0
+        s.close()
+    }
+}
+
+test "live on demand, a running build is not queued again until it is flushed" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Clock.Live } {
+        let s = start_on_demand()?
+        let first = ask(mut s, "/index.bundle?platform=ios")?
+        expect_silence(mut s, first)?
+        expect_builds(mut s, ["ios:index.js"])
+        // A bundle, a map and an `HMRClient` join the running build. Another platform is its own.
+        let second = ask(mut s, "/index.bundle?platform=ios")?
+        let map = ask(mut s, "/index.map?platform=ios")?
+        let other = ask(mut s, "/index.bundle?platform=android")?
+        let c = Client { got: std.bytes.Bytes.new() }
+        let hot = open_socket(mut s, mut c, "/hot", false)?
+        rn_send(mut s, hot, register("http://localhost:8081/index.bundle?platform=ios"))?
+        settle(mut s)?
+        assert c.got.len() == 0
+        expect_builds(mut s, ["android:index.js"])
+        // The end of one build leaves the other one running.
+        s.flush_waiting("ios", "index.js")
+        for fd in [first, second, map] { assert answer_of(mut s, fd)?.starts_with("HTTP/1.1 404 ") }
+        expect_text(mut s, hot, mut c, "GraphNotFoundError")?
+        let again = ask(mut s, "/index.bundle?platform=ios")?
+        let joined = ask(mut s, "/index.bundle?platform=android")?
+        expect_silence(mut s, again)?
+        expect_silence(mut s, joined)?
+        // Nothing was stored, so the flushed route is built again.
+        expect_builds(mut s, ["ios:index.js"])
+        for fd in [again, joined, other, hot] { hang_up(fd) }
+        s.close()
+    }
+}
+
+test "live on demand, a request whose build never ends gets a 504" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Clock.Live } {
+        let s = start_on_demand()?
+        let fd = ask(mut s, "/index.bundle?platform=ios")?
+        let now = std.sys.Clock.now()
+        expire(mut s, now)
+        assert s.client_count() == 1
+        expect_builds(mut s, ["ios:index.js"])
+        expire(mut s, now + REQUEST_NS)
+        // The build is still running, so a new request joins it, and its end answers only that one.
+        let next = ask(mut s, "/index.bundle?platform=ios")?
+        expect_silence(mut s, next)?
+        expect_builds(mut s, [])
+        s.store.set_bundle("ios", "index.js", "v1", "", "1")
+        s.flush_waiting("ios", "index.js")
+        let answer = answer_of(mut s, fd)?
+        assert answer.starts_with("HTTP/1.1 504 Gateway Timeout\r\n")
+        assert answer.ends_with("\r\n\r\nBuild timed out")
+        assert answer_of(mut s, next)?.ends_with("\r\n\r\nv1")
+        settle(mut s)?
+        assert s.client_count() == 0
+        s.close()
+    }
+}
+
+test "live on demand, a client that stopped sending also gets the 504" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Clock.Live } {
+        let s = start_on_demand()?
+        let raw = ask(mut s, "/index.bundle?platform=ios")?
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.shutdown_write(fd) ?? ()
+        let _ = std.os.into_raw(move fd)
+        settle(mut s)?
+        assert s.client_count() == 1
+        let now = std.sys.Clock.now()
+        expire(mut s, now + REQUEST_NS)
+        assert s.client_count() == 0
+        assert answer_of(mut s, raw)?.starts_with("HTTP/1.1 504 Gateway Timeout\r\n")
+        s.close()
+    }
+}
+
+test "live without on_demand nothing is queued" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Clock.Live } {
+        let s = start()?
+        assert fetch(mut s, "/index.bundle?platform=ios")?.starts_with("HTTP/1.1 404 ")
+        assert fetch(mut s, "/index.map?platform=ios")?.starts_with("HTTP/1.1 404 ")
+        assert s.take_pending_builds().is_empty()
+        s.close()
+    }
+}

@@ -1,0 +1,309 @@
+/// `paths` and `baseUrl` of an app's `tsconfig.json` or `jsconfig.json`, with the files it
+/// extends. It follows Rattlepack's `tsconfig.cjs`, and TypeScript where the two differ.
+namespace bp_resolver
+
+/// One key of `paths`, split at its star. An exact key is all prefix. Targets are absolute.
+pub struct TsconfigRule {
+    pub prefix: str
+    pub suffix: str
+    pub has_star: bool
+    pub targets: Vec<str>
+}
+
+pub struct TsconfigPaths {
+    pub base_url: Option<str>
+    pub rules: Vec<TsconfigRule>
+    /// Every config file that was read. A change to one calls for another load.
+    pub inputs: Vec<str>
+}
+
+/// Drops a byte order mark and comments. Strings stay as they are. `.None` for a block comment
+/// that never ends.
+priv fn strip_comments(text: str) -> Option<str> {
+    let bytes: [u8] = text
+    let size = bytes.len()
+    let at: u64 = if size >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { 3 } else { 0 }
+    let out: str = ""
+    let run = at
+    let quoted = false
+    while at < size {
+        let c = bytes[at]
+        if quoted {
+            if c == '\\' { at += 1 } else if c == '"' { quoted = false }
+            at += 1
+            continue
+        }
+        if c == '"' { quoted = true }
+        if c != '/' || at + 1 >= size || (bytes[at + 1] != '/' && bytes[at + 1] != '*') {
+            at += 1
+            continue
+        }
+        out.push(text[run..at])
+        out.push(" ")
+        if bytes[at + 1] == '/' {
+            while at < size && bytes[at] != '\n' && bytes[at] != '\r' { at += 1 }
+        } else {
+            at += 2
+            while at + 1 < size && !(bytes[at] == '*' && bytes[at + 1] == '/') { at += 1 }
+            if at + 1 >= size { return .None }
+            at += 2
+        }
+        run = at
+    }
+    // An escape at the very end steps past the text.
+    out.push(text[run..size])
+    .Some(out)
+}
+
+/// Drops each comma that stands between a value and `}` or `]`. The text has no comments.
+priv fn strip_trailing_commas(text: str) -> str {
+    let bytes: [u8] = text
+    let size = bytes.len()
+    let out: str = ""
+    let run: u64 = 0
+    let at: u64 = 0
+    let quoted = false
+    // The last byte that isn't blank.
+    let last: u8 = 0
+    while at < size {
+        let c = bytes[at]
+        if quoted {
+            if c == '\\' { at += 1 } else if c == '"' { quoted = false }
+            at += 1
+            continue
+        }
+        if c == '"' { quoted = true }
+        if c == ',' && last != '{' && last != '[' && last != ',' && last != 0 {
+            let next = at + 1
+            while next < size && blank(bytes[next]) { next += 1 }
+            if next < size && (bytes[next] == '}' || bytes[next] == ']') {
+                out.push(text[run..at])
+                run = at + 1
+            }
+        }
+        if !blank(c) { last = c }
+        at += 1
+    }
+    out.push(text[run..size])
+    out
+}
+
+/// JSON with a byte order mark, comments and trailing commas.
+priv fn parse_jsonc(text: str) -> Option<Json> { parse_json(strip_trailing_commas(strip_comments(text)?)) }
+
+priv fn is_config(path: str) -> bool needs { std.sys.Fs } { kind_at(path) is .Some(.File) }
+
+priv fn first_config(candidates: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    for candidate in candidates {
+        let path = normalize(candidate)
+        if is_config(path) { return .Some(path) }
+    }
+    .None
+}
+
+/// The file that `extends` means by `name` in a config in `dir`. A path is relative to that
+/// directory, and any other name is looked up in each `node_modules` above it.
+priv fn extended(name: str, dir: str) -> Option<str> needs { std.sys.Fs } {
+    let json = name.ends_with(".json")
+    if is_relative(name) || name.starts_with("/") {
+        let path = join_path(dir, name)
+        let candidates: Vec<str> = [path.clone()]
+        if !json {
+            candidates.push("$path.json")
+            candidates.push(join_path(path, "tsconfig.json"))
+        }
+        return first_config(candidates)
+    }
+    let at: str = dir.clone()
+    loop {
+        let path = join_path(join_path(at, "node_modules"), name)
+        let candidates: Vec<str> = if json { [path.clone()] } else { ["$path.json", path.clone(), join_path(path, "tsconfig.json")] }
+        if first_config(candidates) is .Some(found) { return .Some(found) }
+        let .Some(above) = parent_path(at) else { return .None }
+        at = above
+    }
+}
+
+/// The path that `target` names in a config in `dir`. `root` is what `$${configDir}` stands for.
+priv fn config_path(root: str, dir: str, target: str) -> str {
+    let variable = "$${configDir}"
+    if !target.starts_with(variable) { return normalize(join_path(dir, target)) }
+    let rest = target[variable.len()..].clone()
+    normalize("$root$rest")
+}
+
+/// What one config and the files it extends say. `paths` keeps the directory of its config.
+priv struct Layer {
+    base_url: Option<str>
+    paths: Option<(str, Vec<Json.Field>)>
+}
+
+priv fn Layer.inherit(mut layer: Layer, move from: Layer) {
+    if from.base_url is .Some(base) { layer.base_url = .Some(base.clone()) }
+    if from.paths is .Some(paths) { layer.paths = .Some((paths.0.clone(), copy_fields(paths.1))) }
+}
+
+priv fn copy_fields(fields: Vec<Json.Field>) -> Vec<Json.Field> {
+    let out: Vec<Json.Field> = []
+    for i in 0..fields.len() {
+        // Only strings in arrays matter to `paths`.
+        let targets: Vec<Json> = []
+        if fields[i].value is .Array(items) {
+            for j in 0..items.len() {
+                if items[j] is .Text(target) { targets.push(.Text(target.clone())) }
+            }
+        }
+        out.push(Json.Field { key: fields[i].key.clone(), value: .Array(targets) })
+    }
+    out
+}
+
+/// `chain` has the real paths of the configs that lead here, so a cycle ends. A config that
+/// cannot be read says nothing, but stays an input.
+priv fn load_layer(root: str, file: str, mut chain: Vec<str>, mut inputs: Vec<str>) -> Layer needs { std.sys.Fs } {
+    let layer = Layer { base_url: .None, paths: .None }
+    let real = resolved(file) ?? file.clone()
+    if chain.contains(real) { return layer }
+    if !inputs.contains(file) { inputs.push(file.clone()) }
+    let text = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { .. } => return layer,
+        std.Malformed { .. } => return layer,
+    }
+    let .Some(config) = parse_jsonc(text) else { return layer }
+    let .Some(dir) = parent_path(file) else { return layer }
+    let names: Vec<str> = []
+    if config.field("extends") is .Some(value) {
+        match value {
+            .Text(name) => names.push(name.clone()),
+            .Array(items) => {
+                for i in 0..items.len() {
+                    if items[i] is .Text(name) { names.push(name.clone()) }
+                }
+            }
+            .Object(_) | .Null | .False | .Other => {},
+        }
+    }
+    chain.push(real)
+    for name in names {
+        if extended(name, dir) is .Some(parent) {
+            Layer.inherit(mut layer, load_layer(root, parent, mut chain, mut inputs))
+        }
+    }
+    let _ = chain.pop() ?? ""
+    if config.field("compilerOptions") is .Some(options) {
+        if options.field("baseUrl") is .Some(value) && value is .Text(base) {
+            let written: str = base.clone()
+            layer.base_url = .Some(config_path(root, dir, written))
+        }
+        if options.field("paths") is .Some(value) && value is .Object(fields) {
+            layer.paths = .Some((dir.clone(), copy_fields(fields)))
+        }
+    }
+    layer
+}
+
+priv fn rules_of(root: str, base: str, fields: Vec<Json.Field>) -> Vec<TsconfigRule> {
+    let rules: Vec<TsconfigRule> = []
+    for i in 0..fields.len() {
+        // As in JavaScript, a repeated key stays where it first stood and takes its last value.
+        let repeated = false
+        for j in 0..i {
+            if fields[j].key == fields[i].key { repeated = true }
+        }
+        if repeated { continue }
+        let last = i
+        for j in i + 1..fields.len() {
+            if fields[j].key == fields[i].key { last = j }
+        }
+        let targets: Vec<str> = []
+        if fields[last].value is .Array(items) {
+            for j in 0..items.len() {
+                if items[j] is .Text(target) && !target.ends_with(".d.ts") { targets.push(config_path(root, base, target)) }
+            }
+        }
+        if targets.is_empty() { continue }
+        let key = fields[i].key.clone()
+        let size = key.len()
+        let star = key.find_byte_in(0, size, '*')
+        let has_star = star < size
+        let suffix: str = if has_star { key[star + 1..].clone() } else { "" }
+        rules.push(TsconfigRule { prefix: key[..star].clone(), suffix, has_star, targets })
+    }
+    rules
+}
+
+/// Reads `tsconfig.json`, or else `jsconfig.json`, in the absolute directory `root`. `.None` when
+/// it has neither. A config without paths still answers, so that its `inputs` can be watched.
+pub fn load_tsconfig_paths(root: str) -> Option<TsconfigPaths> needs { std.sys.Fs } {
+    let top = normalize(root)
+    let file = first_config([join_path(top, "tsconfig.json"), join_path(top, "jsconfig.json")])?
+    let chain: Vec<str> = []
+    let inputs: Vec<str> = []
+    let layer = load_layer(top, file, mut chain, mut inputs)
+    let rules: Vec<TsconfigRule> = []
+    if layer.paths is .Some(paths) {
+        // Without `baseUrl`, targets are relative to the config that lists them.
+        let base: str = if layer.base_url is .Some(url) { url.clone() } else { paths.0.clone() }
+        rules = rules_of(top, base, paths.1)
+    }
+    .Some(TsconfigPaths { base_url: layer.base_url.clone(), rules, inputs })
+}
+
+priv fn TsconfigRule.matches(rule: TsconfigRule, request: str) -> bool {
+    rule.has_star && request.len() >= rule.prefix.len() + rule.suffix.len()
+        && request.starts_with(rule.prefix) && request.ends_with(rule.suffix)
+}
+
+/// Adds `path` unless it names a declaration file, which has nothing to run.
+priv fn push_runtime(mut found: Vec<str>, move path: str) {
+    if !path.ends_with(".d.ts") { found.push(path) }
+}
+
+/// Adds the targets of a wildcard rule that matches `request`.
+priv fn TsconfigRule.fill(rule: TsconfigRule, request: str, mut found: Vec<str>) {
+    let middle = request[rule.prefix.len()..request.len() - rule.suffix.len()].clone()
+    for i in 0..rule.targets.len() {
+        let target = rule.targets[i].clone()
+        let size = target.len()
+        let star = target.find_byte_in(0, size, '*')
+        if star == size {
+            found.push(target)
+            continue
+        }
+        let out: str = target[..star].clone()
+        out.push(middle)
+        out.push(target[star + 1..])
+        push_runtime(mut found, normalize(out))
+    }
+}
+
+/// The paths that a bare `request` can stand for, in the order to try them. Relative and absolute
+/// requests have none.
+pub fn expand_tsconfig_paths(config: TsconfigPaths, request: str) -> Vec<str> {
+    let found: Vec<str> = []
+    if request.is_empty() || request.starts_with("/") || is_relative(request) { return found }
+    let count = config.rules.len()
+    for i in 0..count {
+        if !config.rules[i].has_star && config.rules[i].prefix == request {
+            for j in 0..config.rules[i].targets.len() { found.push(config.rules[i].targets[j].clone()) }
+            return found
+        }
+    }
+    // The longest prefix wins, and the first of equals.
+    let best = count
+    for i in 0..count {
+        if !config.rules[i].matches(request) { continue }
+        if best == count || config.rules[i].prefix.len() > config.rules[best].prefix.len() { best = i }
+    }
+    if best == count {
+        if config.base_url is .Some(base) { push_runtime(mut found, normalize("$base/$request")) }
+        return found
+    }
+    config.rules[best].fill(request, mut found)
+    if !config.rules[best].prefix.is_empty() {
+        for i in 0..count {
+            if config.rules[i].prefix.is_empty() && config.rules[i].matches(request) { config.rules[i].fill(request, mut found) }
+        }
+    }
+    found
+}

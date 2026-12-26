@@ -1,0 +1,460 @@
+/// Commands that explain an app: `doctor` checks its setup, and `trace`, `cycles` and `impact` answer
+/// questions about its imports. They never run a transform, so they also work on an app that does not
+/// build.
+namespace bloodpack
+
+/// The modules that an entry reaches. Module 0 is the entry, and the others are numbered breadth
+/// first. `deps[i]` has the imports of module `i` in their order.
+priv struct ImportGraph {
+    names: Vec<str>
+    paths: Vec<str>
+    deps: Vec<Vec<u64>>
+    /// Imports that lead nowhere, as the bundler reports them.
+    problems: Vec<str>
+}
+
+priv fn import_graph(opts: BuildOptions) -> ImportGraph needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { AppBuildError } {
+    let entry = std.sys.Fs.resolve(opts.entry_abs) catch {
+        std.sys.IoError { kind, .. } => fail build_error("Cannot read entry ${opts.entry_rel}: ${kind.message()}")
+    }
+    if !is_file(entry) { fail build_error("Cannot read entry ${opts.entry_rel}: it is not a file") }
+    let session = bp_resolver.Session.new(.None, false)
+    session.set_tsconfig(bp_resolver.load_tsconfig_paths(opts.root))
+    let graph = ImportGraph { names: [], paths: [entry.clone()], deps: [], problems: [] }
+    let ids: Map<str, u64> = Map.new()
+    ids.insert(entry, 0)
+    let contexts: Map<str, Context> = Map.new()
+    let start: u64 = 0
+    while start < graph.paths.len() {
+        let wave = graph.paths.slice(start, graph.paths.len())
+        start += wave.len()
+        let sources: Vec<str> = []
+        let jobs: Vec<u64> = []
+        for i in 0..wave.len() {
+            let source: str = ""
+            if wave[i].starts_with("/") && !contexts.contains(wave[i]) && !bp_bundle.is_asset_ext(wave[i]) {
+                match try read_source(opts.root, wave[i]) {
+                    .Ok(text) => source = text.clone(),
+                    .Err(e) => graph.problems.push(e.message.clone()),
+                }
+            }
+            sources.push(source)
+            jobs.push(i)
+        }
+        let requests = map_jobs(jobs, opts.parallel && jobs.len() >= PARALLEL_EXTRACTS, |i: u64| -> Requests { extract_requests(sources[i], wave[i], opts.env_defines) })
+        for i in 0..wave.len() {
+            let path = wave[i].clone()
+            let slots = Slots { dep_map: [], targets: [] }
+            let asked: Set<str> = Set.new()
+            let name = shown(opts.root, path)
+            if contexts.get_view(path) is .Some(context) {
+                name = context.rel_path.clone()
+                for item in context.made.entries { slots.targets.push(item.abs_path.clone()) }
+            }
+            for edge in requests[i].edges {
+                if !asked.insert(edge.request.clone()) { continue }
+                match find_target(mut session, opts, path, edge.request, edge.mode) {
+                    .Some(target) => slots.targets.push(target.clone()),
+                    .None => if !edge.weak { graph.problems.push(cannot_resolve(opts, path, edge.request).message.clone()) },
+                }
+            }
+            if (try resolve_contexts(opts, path, requests[i].contexts, mut slots, mut contexts)) is .Err(e) { graph.problems.push(e.message) }
+            let deps: Vec<u64> = []
+            for target in slots.targets {
+                let id = ids.get_cloned(target) ?? graph.paths.len()
+                if id == graph.paths.len() {
+                    ids.insert(target.clone(), id)
+                    graph.paths.push(target.clone())
+                }
+                deps.push(id)
+            }
+            graph.names.push(name)
+            graph.deps.push(deps)
+        }
+    }
+    drain_warnings(mut session)
+    graph
+}
+
+/// The names of a shortest way from one module to another. A way from a module to itself is a cycle.
+/// Empty when there is none.
+priv fn ImportGraph.shortest(g: ImportGraph, from: u64, to: u64) -> Vec<str> {
+    let none = g.names.len()
+    let via = Vec.filled(none, none)
+    let queue: Vec<u64> = [from]
+    let at: u64 = 0
+    while at < queue.len() {
+        let id = queue[at]
+        at += 1
+        for dep in g.deps[id] {
+            if via[dep] != none { continue }
+            via[dep] = id
+            if dep != to {
+                queue.push(dep)
+                continue
+            }
+            let way: Vec<str> = [g.names[to].clone()]
+            let step = id
+            while step != from {
+                way.push(g.names[step].clone())
+                step = via[step]
+            }
+            way.push(g.names[from].clone())
+            way.reverse()
+            return way
+        }
+    }
+    []
+}
+
+@derive(std.Json)
+priv struct GraphAnswer {
+    order: Vec<u64>
+    affected: Vec<u64>
+    cycles: Vec<Vec<u64>>
+}
+
+priv fn ImportGraph.analyze(g: ImportGraph, changed: Vec<u64>) -> GraphAnswer {
+    let edges: str = ""
+    for i in 0..g.deps.len() {
+        edges.push("$i\t\n")
+        for dep in g.deps[i] { edges.push("$i\t$dep\n") }
+    }
+    let changes: Vec<str> = []
+    for id in changed { changes.push("$id") }
+    let none = GraphAnswer { order: [], affected: [], cycles: [] }
+    let .Some(text) = bp_graph.analyze_text(edges, changes) else { return none }
+    try { std.json.decode<GraphAnswer>(text)? } catch { std.json.Bad { .. } => none }
+}
+
+priv fn ImportGraph.names_of(g: ImportGraph, ids: Vec<u64>) -> Vec<str> {
+    let sorted = ids.clone()
+    sorted.sort()
+    let out: Vec<str> = []
+    for id in sorted { out.push(g.names[id].clone()) }
+    out
+}
+
+/// The module that `target` means: a path from the root, else the end of one, else a package. Of
+/// several, the one nearest to the entry.
+priv fn ImportGraph.find(g: ImportGraph, target: str) -> Option<u64> {
+    let name: str = if target.starts_with("./") { target[2..].clone() } else { target.clone() }
+    if name.ends_with("/") { name = name[..name.len() - 1].clone() }
+    if name.is_empty() { return .None }
+    for i in 0..g.names.len() { if g.names[i] == name || g.paths[i] == name { return .Some(i) } }
+    for i in 0..g.names.len() { if g.names[i].ends_with("/$name") { return .Some(i) } }
+    let package: str = if name.starts_with("node_modules/") { "$name/" } else { "node_modules/$name/" }
+    for i in 0..g.names.len() { if "/${g.names[i]}".contains("/$package") { return .Some(i) } }
+    .None
+}
+
+/// `path` is empty when the entry does not reach the target.
+@derive(std.Json)
+pub struct TraceReport {
+    entry: str
+    target: str
+    found: bool
+    path: Vec<str>
+    problems: Vec<str>
+}
+
+priv fn trace_report(opts: BuildOptions, target: str) -> TraceReport needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { AppBuildError } {
+    let graph = import_graph(opts)?
+    let path: Vec<str> = match graph.find(target) {
+        .Some(id) => if id == 0 { [graph.names[0].clone()] } else { graph.shortest(0, id) },
+        .None => [],
+    }
+    TraceReport { entry: graph.names[0].clone(), target: target.clone(), found: !path.is_empty(), path, problems: graph.problems }
+}
+
+/// Modules that all import each other. `path` is one way around, and ends where it starts.
+@derive(std.Json)
+pub struct CycleReport {
+    modules: Vec<str>
+    path: Vec<str>
+}
+
+@derive(std.Json)
+pub struct CyclesReport {
+    entry: str
+    modules: u64
+    cycles: Vec<CycleReport>
+    problems: Vec<str>
+}
+
+priv fn cycles_report(opts: BuildOptions) -> CyclesReport needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { AppBuildError } {
+    let graph = import_graph(opts)?
+    let cycles: Vec<CycleReport> = []
+    for ids in graph.analyze([]).cycles {
+        let first = ids[0]
+        for id in ids { first = std.num.min<u64>(first, id) }
+        cycles.push(CycleReport { modules: graph.names_of(ids), path: graph.shortest(first, first) })
+    }
+    CyclesReport { entry: graph.names[0].clone(), modules: graph.names.len(), cycles, problems: graph.problems }
+}
+
+/// `affected` has the changed modules too. `unused` has the files that the entry does not reach.
+@derive(std.Json)
+pub struct ImpactReport {
+    entry: str
+    changed: Vec<str>
+    unused: Vec<str>
+    affected: Vec<str>
+    problems: Vec<str>
+}
+
+priv fn impact_report(opts: BuildOptions, changed: Vec<str>) -> ImpactReport needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { AppBuildError } {
+    let graph = import_graph(opts)?
+    let ids: Vec<u64> = []
+    let unused: Vec<str> = []
+    for name in changed {
+        let path = bp_resolver.normalize(if name.starts_with("/") { name.clone() } else { "${opts.root}/$name" })
+        let real = (try std.sys.Fs.resolve(path)).ok() ?? path
+        let found = false
+        for i in 0..graph.paths.len() {
+            if graph.paths[i] != real && graph.paths[i] != path { continue }
+            found = true
+            if !ids.contains(i) { ids.push(i) }
+        }
+        if !found { unused.push(name.clone()) }
+    }
+    ImpactReport {
+        entry: graph.names[0].clone(), changed: graph.names_of(ids), unused,
+        affected: graph.names_of(graph.analyze(ids).affected), problems: graph.problems,
+    }
+}
+
+@derive(std.Json)
+pub struct DoctorReport {
+    ok: bool
+    root: str
+    /// `.None` without a `package.json` that can be read.
+    package: Option<str>
+    react_native: bool
+    expo: bool
+    expo_router: bool
+    /// The config with `paths`, and how many of them it has.
+    tsconfig: Option<str>
+    tsconfig_rules: u64
+    env_files: Vec<str>
+    /// Only names. A value may be a secret all the same.
+    env_names: Vec<str>
+    hermesc: Option<str>
+    watcher: bool
+}
+
+/// Whether the app lists a package, or has it installed.
+priv fn has_package(root: str, manifest: Option<bp_resolver.Json>, name: str) -> bool needs { std.sys.Fs } {
+    if manifest is .Some(json) {
+        for group in ["dependencies", "devDependencies"] {
+            if json.field(group) is .Some(list) && list.field(name).is_some() { return true }
+        }
+    }
+    is_file("$root/node_modules/$name/package.json")
+}
+
+/// Whether the root can be watched now.
+priv fn can_watch(root: str) -> bool needs { std.sys.Host, std.os.Libc } {
+    let .Ok(watcher) = (try bp_watch.ProjectWatcher.open(bp_watch.WatcherConfig { root: root.clone() })) else { return false }
+    let polled = try watcher.poll_changes(1)
+    bp_watch.ProjectWatcher.close(move watcher)
+    polled.is_ok()
+}
+
+priv fn doctor_report(root: str) -> DoctorReport needs { std.sys.Host, std.os.Libc } {
+    let text = try { Option<str>.Some(std.sys.Fs.read_text("$root/package.json")?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let manifest: Option<bp_resolver.Json> = if text is .Some(found) { bp_resolver.parse_json(found) } else { .None }
+    let package: Option<str> = .None
+    if manifest is .Some(json) {
+        package = .Some("")
+        if json.field("name") is .Some(value) && value is .Text(name) { package = .Some(name.clone()) }
+    }
+    let tsconfig: Option<str> = .None
+    let rules: u64 = 0
+    if bp_resolver.load_tsconfig_paths(root) is .Some(config) {
+        rules = config.rules.len()
+        if !config.inputs.is_empty() { tsconfig = .Some(shown(root, config.inputs[0])) }
+    }
+    let env = load_env(root, "ios", true)
+    let env_files: Vec<str> = []
+    // The files of both modes, each once.
+    for path in [env.watched[0].clone(), env.watched[1].clone(), "$root/.env.production", env.watched[2].clone(), env.watched[3].clone(), "$root/.env.production.local"] {
+        if is_file(path) { env_files.push(shown(root, path)) }
+    }
+    let env_names: Vec<str> = []
+    for entry in env.env_defines {
+        if entry.0.starts_with(PUBLIC_PREFIX) { env_names.push(entry.0.clone()) }
+    }
+    let hermesc: Option<str> = if bp_bundle.find_hermesc(root) is .Some(path) { .Some(shown(root, path)) } else { .None }
+    let watcher = can_watch(root)
+    DoctorReport {
+        ok: package.is_some() && watcher,
+        root: root.clone(),
+        react_native: has_package(root, manifest, "react-native"),
+        expo: has_package(root, manifest, "expo"),
+        expo_router: has_package(root, manifest, "expo-router"),
+        package, tsconfig, tsconfig_rules: rules, env_files, env_names, hermesc, watcher,
+    }
+}
+
+priv fn listed(items: Vec<str>) -> str { if items.is_empty() { "none" } else { std.text.join(items, ", ") } }
+
+pub fn DoctorReport.text(r: DoctorReport) -> str {
+    let out: str = "root          ${r.root}\n"
+    out.push("package.json  ${if r.package is .Some(name) { if name.is_empty() { "ok, without a name" } else { name.clone() } } else { "missing or not JSON" }}\n")
+    let kinds: Vec<str> = []
+    if r.react_native { kinds.push("React Native") }
+    if r.expo { kinds.push("Expo") }
+    if r.expo_router { kinds.push("Expo Router") }
+    out.push("framework     ${listed(kinds)}\n")
+    out.push("tsconfig      ${if r.tsconfig is .Some(file) { "$file, ${r.tsconfig_rules} path rules" } else { "none" }}\n")
+    out.push("env files     ${listed(r.env_files)}\n")
+    out.push("env names     ${listed(r.env_names)}\n")
+    out.push("hermesc       ${r.hermesc ?? "not found"}\n")
+    out.push("watcher       ${if r.watcher { "ok" } else { "cannot watch the root" }}\n")
+    out.push(if r.ok { "No problems found.\n" } else { "Problems found.\n" })
+    out
+}
+
+pub fn TraceReport.text(r: TraceReport) -> str {
+    if !r.found { return "${r.entry} does not reach ${r.target}\n" }
+    let out: str = "${r.path[0]}\n"
+    for i in 1..r.path.len() { out.push("  -> ${r.path[i]}\n") }
+    out
+}
+
+/// How many modules of one cycle the text names.
+priv const MAX_SHOWN: u64 = 10
+
+pub fn CyclesReport.text(r: CyclesReport) -> str {
+    if r.cycles.is_empty() { return "No import cycles in ${r.modules} modules.\n" }
+    let out: str = "${r.cycles.len()} import cycles in ${r.modules} modules.\n"
+    for cycle in r.cycles {
+        out.push("\n${std.text.join(cycle.path, " -> ")}\n")
+        // The way around may leave some out.
+        if cycle.modules.len() + 1 == cycle.path.len() { continue }
+        out.push("  ${cycle.modules.len()} modules import each other here:\n")
+        for i in 0..std.num.min<u64>(cycle.modules.len(), MAX_SHOWN) { out.push("    ${cycle.modules[i]}\n") }
+        if cycle.modules.len() > MAX_SHOWN { out.push("    and ${cycle.modules.len() - MAX_SHOWN} more, all in --json\n") }
+    }
+    out
+}
+
+pub fn ImpactReport.text(r: ImpactReport) -> str {
+    let out: str = ""
+    for name in r.unused { out.push("$name is not in the graph of ${r.entry}\n") }
+    out.push("${r.affected.len()} modules affected by ${r.changed.len()} changed.\n")
+    for name in r.affected { out.push("  $name\n") }
+    out
+}
+
+priv const DIAG_USAGE: str = "Usage: bloodpack doctor [ROOT] [--json] | trace ENTRY TARGET | cycles ENTRY | impact ENTRY CHANGED... [--platform ios|android] [--root DIR] [--json]"
+
+/// The arguments of the four commands. `names` has those without a dash.
+priv struct DiagArgs {
+    names: Vec<str> = []
+    root: str = "."
+    platform: str = "ios"
+    json: bool = false
+}
+
+priv fn parse_diag_args(args: Vec<str>) -> DiagArgs fails { UsageError } {
+    let a = DiagArgs {}
+    let i: u64 = 1
+    while i < args.len() {
+        let name = args[i].clone()
+        i += 1
+        if name == "--json" {
+            a.json = true
+        } else if !name.starts_with("--") {
+            a.names.push(name)
+        } else if args[0] == "doctor" || (name != "--root" && name != "--platform") {
+            fail UsageError { message: "Unknown option: $name" }
+        } else if i == args.len() {
+            fail UsageError { message: "Missing value: $name" }
+        } else {
+            let value = args[i].clone()
+            i += 1
+            if name == "--root" {
+                a.root = value
+            } else {
+                if value != "ios" && value != "android" { fail UsageError { message: "--platform must be ios or android" } }
+                a.platform = value
+            }
+        }
+    }
+    let count = a.names.len()
+    let fits = match args[0] {
+        "doctor" => count <= 1,
+        "trace" => count == 2,
+        "cycles" => count == 1,
+        _ => count >= 2,
+    }
+    if !fits { fail UsageError { message: DIAG_USAGE.clone() } }
+    if args[0] == "doctor" && count == 1 { a.root = a.names[0].clone() }
+    a
+}
+
+/// Prints the answer to one command. The exit code is 1 when `doctor` finds a problem, when `trace`
+/// finds no way, and when there is no answer.
+priv fn run_diag(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
+    let a = parse_diag_args(args) catch {
+        UsageError { message } => {
+            std.sys.Stdio.eprintln(message)
+            return 2
+        }
+    }
+    let given: str = if a.root.starts_with("/") { a.root.clone() } else { "$cwd/${a.root}" }
+    let .Ok(root) = (try std.sys.Fs.resolve(given)) else {
+        std.sys.Stdio.eprintln("Cannot resolve root ${a.root}")
+        return 1
+    }
+    try {
+        let code: u8 = 0
+        let out: str = ""
+        let problems: Vec<str> = []
+        if args[0] == "doctor" {
+            let report = doctor_report(root)
+            out = if a.json { "${std.json.encode(report)}\n" } else { report.text() }
+            code = if report.ok { 0 } else { 1 }
+        } else {
+            let entry = a.names[0].clone()
+            let opts = BuildOptions {
+                root: root.clone(),
+                entry_abs: bp_resolver.normalize(if entry.starts_with("/") { entry.clone() } else { "$root/$entry" }),
+                entry_rel: entry,
+                platform: a.platform.clone(),
+                env_defines: load_env(root, a.platform, true).env_defines,
+            }
+            if args[0] == "trace" {
+                let report = trace_report(opts, a.names[1])?
+                out = if a.json { "${std.json.encode(report)}\n" } else { report.text() }
+                code = if report.found { 0 } else { 1 }
+                problems = report.problems
+            } else if args[0] == "cycles" {
+                let report = cycles_report(opts)?
+                out = if a.json { "${std.json.encode(report)}\n" } else { report.text() }
+                problems = report.problems
+            } else {
+                let report = impact_report(opts, a.names.slice(1, a.names.len()))?
+                out = if a.json { "${std.json.encode(report)}\n" } else { report.text() }
+                problems = report.problems
+            }
+        }
+        write_out_safe(out)?
+        if !a.json { for problem in problems { std.sys.Stdio.eprintln("warning: $problem") } }
+        code
+    } catch {
+        AppBuildError { message } => {
+            std.sys.Stdio.eprintln(message)
+            1
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("$path: ${kind.message()}")
+            1
+        },
+    }
+}

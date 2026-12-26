@@ -1,7 +1,7 @@
 /// Native CLI entrypoint for Bloodpack. Wire-compatible with Rattlepack's native binary
 /// (`resolve`, `batch`, `stream`, `observe`, `watch-stream`, `graph-core`, `link`, `check`)
 /// plus Phase 2 native commands (`extract`, `watch`, `daemon`, `serve`) and the Phase 3 bundler
-/// (`bundle`, and real bundles in `serve`).
+/// (`bundle`, and real bundles in `serve`). `doctor`, `trace`, `cycles` and `impact` explain an app.
 namespace bloodpack
 
 /// Maximum size of a single `check` input table header+body (256 MiB) to guard against
@@ -578,7 +578,7 @@ priv fn run_daemon(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host } {
     2
 }
 
-priv const BUNDLE_USAGE: str = "Usage: bloodpack bundle ENTRY [--platform ios|android] [--dev|--prod] [--jsx classic|automatic] [--fast-refresh] [--root DIR] [--out FILE] [--sourcemap-out FILE] [--sourcemap-url URL] [--assets-dest DIR] [--hermes] [--hermesc PATH] [--cache-dir DIR]"
+priv const BUNDLE_USAGE: str = "Usage: bloodpack bundle ENTRY [--platform ios|android] [--dev|--prod] [--jsx classic|automatic] [--fast-refresh] [--root DIR] [--out FILE] [--sourcemap-out FILE] [--sourcemap-url URL] [--assets-dest DIR] [--hermes] [--hermesc PATH] [--cache-dir DIR] [--minify|--no-minify] [--no-polyfills] [--no-parallel]"
 
 /// The arguments of `bundle`. A path that is not absolute starts at the working directory, but
 /// `entry` starts at `root`.
@@ -596,6 +596,10 @@ priv struct BundleArgs {
     hermes: bool = false
     hermesc: Option<str> = .None
     cache_dir: Option<str> = .None
+    /// `.None` leaves it to `dev`: only a production bundle is minified.
+    minify: Option<bool> = .None
+    polyfills: bool = true
+    parallel: bool = true
 }
 
 priv struct UsageError { message: str }
@@ -619,6 +623,10 @@ priv fn parse_bundle_args(args: Vec<str>) -> BundleArgs fails { UsageError } {
             "--prod" => { a.dev = false; continue },
             "--hermes" => { a.hermes = true; continue },
             "--fast-refresh" => { a.fast_refresh = true; continue },
+            "--minify" => { a.minify = .Some(true); continue },
+            "--no-minify" => { a.minify = .Some(false); continue },
+            "--no-polyfills" => { a.polyfills = false; continue },
+            "--no-parallel" => { a.parallel = false; continue },
             _ => {},
         }
         if !name.starts_with("--") {
@@ -668,7 +676,7 @@ priv fn write_output(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sy
 }
 
 /// Builds and writes what `a` asks for, and answers with the summary of it.
-priv fn bundle_to_outputs(a: BundleArgs) needs { std.sys.Host } fails { AppBuildError, bp_bundle.BundleError, std.sys.IoError } {
+priv fn bundle_to_outputs(a: BundleArgs) needs { std.sys.Host, std.tasks.Tasks } fails { AppBuildError, bp_bundle.BundleError, std.sys.IoError } {
     let started = std.perf.now_ns()
     let root = std.sys.Fs.resolve(a.root)?
     let cache_dir = cache_path(std.sys.Fs.resolve(".")?, a.cache_dir)
@@ -685,6 +693,10 @@ priv fn bundle_to_outputs(a: BundleArgs) needs { std.sys.Host } fails { AppBuild
         fast_refresh: a.fast_refresh,
         source_map_url: url,
         cache_dir: cache_dir.clone(),
+        minify: a.minify ?? !a.dev,
+        polyfills: a.polyfills,
+        env_defines: load_env(root, a.platform, a.dev).env_defines,
+        parallel: a.parallel,
     })?
     if a.assets_dest is .Some(dir) { bp_bundle.copy_assets(built.assets, a.platform, dir)? }
     let source_map = built.source_map.clone()
@@ -716,7 +728,7 @@ priv fn bundle_to_outputs(a: BundleArgs) needs { std.sys.Host } fails { AppBuild
     }
 }
 
-priv fn run_bundle(args: Vec<str>) -> u8 needs { std.sys.Host } {
+priv fn run_bundle(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     let a = parse_bundle_args(args) catch {
         UsageError { message } => {
             std.sys.Stdio.eprintln(message)
@@ -738,8 +750,8 @@ priv fn run_bundle(args: Vec<str>) -> u8 needs { std.sys.Host } {
     }
 }
 
-/// The one app that `serve` bundles, and the build that its clients have.
-priv struct LiveApp {
+/// An app that `serve` bundles for one platform, and the build that its clients have.
+pub struct LiveApp {
     options: BuildOptions
     state: BuildState
     /// The modules of revision `revision`. Before the first build that works, there are none and the
@@ -751,10 +763,14 @@ priv struct LiveApp {
 
 /// Builds the app and tells the clients what changed: an update, an error, the end of an error, or
 /// nothing.
-priv fn LiveApp.refresh(mut app: LiveApp, mut server: bp_hmr.HmrServer) needs { std.sys.Host } {
+priv fn LiveApp.refresh(mut app: LiveApp, mut server: bp_hmr.HmrServer) needs { std.sys.Host, std.tasks.Tasks } {
     let entry = app.options.entry_rel.clone()
     let platform = app.options.platform.clone()
-    let built = rebuild_bundle(app.options, mut app.state) catch {
+    let built = try {
+        // The entry may have become a link since the last build.
+        check_entry(app.options)?
+        rebuild_bundle(app.options, mut app.state)?
+    } catch {
         AppBuildError { message } => {
             // One edit can arrive as several changes, and the app shows the error already.
             if app.error is .Some(known) && known == message { return }
@@ -785,7 +801,88 @@ priv fn LiveApp.refresh(mut app: LiveApp, mut server: bp_hmr.HmrServer) needs { 
     app.modules = index_modules(modules)
 }
 
-priv fn run_serve(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host, std.os.Libc } {
+/// How many apps one `serve` keeps building. Each has its whole bundle in memory.
+priv const MAX_SERVE_ROUTES: u64 = 32
+
+/// The apps of `serve`, by `<platform>:<entry>`. A client gets one by asking for its bundle.
+pub struct LiveRoutes {
+    /// The options that all of them share.
+    base: BuildOptions
+    routes: Map<str, LiveApp>
+    /// The refused bundles whose error the server still has, the oldest first.
+    refused: Vec<bp_hmr.BuildTarget> = []
+}
+
+/// Fails unless the entry is a file inside of the project, wherever links lead.
+priv fn check_entry(opts: BuildOptions) needs { std.sys.Fs } fails { AppBuildError } {
+    let entry = std.sys.Fs.resolve(opts.entry_abs) catch {
+        std.sys.IoError { kind, .. } => fail build_error("Cannot read ${opts.entry_rel}: ${kind.message()}")
+    }
+    if !is_below(opts.root, opts.entry_abs) || !is_below(opts.root, entry) {
+        fail build_error("The entry ${opts.entry_rel} is outside of the project")
+    }
+    if !is_file(entry) { fail build_error("Cannot read ${opts.entry_rel}: it is not a file") }
+}
+
+/// Answers with an error and keeps no app. The server repeats an error until something ends it, so
+/// the next edit does, and then a client may ask again.
+priv fn LiveRoutes.refuse(mut r: LiveRoutes, mut server: bp_hmr.HmrServer, platform: str, entry: str, message: str) needs { std.sys.Host } {
+    let _ = server.publish_error(platform, entry, "BuildError", message)
+    if r.refused.len() >= MAX_SERVE_ROUTES {
+        if (try r.refused.remove(0)) is .Ok(oldest) { let _ = server.clear_error(oldest.platform, oldest.entry) }
+    }
+    r.refused.push(bp_hmr.BuildTarget { entry: entry.clone(), platform: platform.clone() })
+}
+
+/// Builds the bundle that clients wait for, and answers them.
+pub fn LiveRoutes.build(mut r: LiveRoutes, mut server: bp_hmr.HmrServer, platform: str, entry: str) needs { std.sys.Host, std.tasks.Tasks } {
+    let key = bp_hmr.route_key(platform, entry)
+    if r.routes.remove(key) is .Some(app) {
+        app.refresh(mut server)
+        r.routes.insert(key, app)
+    } else {
+        let options = BuildOptions {
+            entry_abs: bp_resolver.normalize("${r.base.root}/$entry"),
+            entry_rel: entry.clone(),
+            platform: platform.clone(),
+            ..r.base.clone()
+        }
+        if (try check_entry(options)) is .Err(e) {
+            r.refuse(mut server, platform, entry, e.message)
+        } else if r.routes.len() >= MAX_SERVE_ROUTES {
+            r.refuse(mut server, platform, entry, "Cannot serve $entry: $MAX_SERVE_ROUTES bundles are open already")
+        } else {
+            options.env_defines = load_env(r.base.root, platform, r.base.dev).env_defines
+            let app = LiveApp { options, state: BuildState.new(), modules: Map.new(), revision: 0, error: .None }
+            app.refresh(mut server)
+            r.routes.insert(key, app)
+        }
+    }
+    // Without this, the clients wait for ever.
+    let _ = server.flush_waiting(platform, entry)
+}
+
+priv fn is_below(root: str, path: str) -> bool { path.starts_with(if root == "/" { "/" } else { "$root/" }) }
+
+pub fn LiveRoutes.build_pending(mut r: LiveRoutes, mut server: bp_hmr.HmrServer) needs { std.sys.Host, std.tasks.Tasks } {
+    for target in server.take_pending_builds() { r.build(mut server, target.platform, target.entry) }
+}
+
+/// Builds every app again after an edit, which may be one of a `.env` file.
+pub fn LiveRoutes.refresh_all(mut r: LiveRoutes, mut server: bp_hmr.HmrServer) needs { std.sys.Host, std.tasks.Tasks } {
+    for target in r.refused { let _ = server.clear_error(target.platform, target.entry) }
+    r.refused = []
+    let keys: Vec<str> = []
+    for key in r.routes.keys_view() { keys.push(key.clone()) }
+    for key in keys {
+        let .Some(app) = r.routes.remove(key) else { continue }
+        app.options.env_defines = load_env(r.base.root, app.options.platform, r.base.dev).env_defines
+        app.refresh(mut server)
+        r.routes.insert(key.clone(), app)
+    }
+}
+
+priv fn run_serve(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
     let root: str = cwd.clone()
     let host: str = "127.0.0.1"
     let port: u16 = 8081
@@ -794,6 +891,9 @@ priv fn run_serve(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host, std.os.L
     let jsx: bp_transform.JsxRuntime = .Classic
     let fast_refresh = true
     let cache_dir: Option<str> = .None
+    let minify = false
+    let polyfills = true
+    let parallel = true
     let i: u64 = 1
     while i < args.len() {
         if args[i] == "--root" && i + 1 < args.len() {
@@ -821,6 +921,10 @@ priv fn run_serve(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host, std.os.L
             i += 2
         } else if args[i] == "--platform" && i + 1 < args.len() {
             platform = args[i + 1].clone()
+            if platform != "ios" && platform != "android" {
+                std.sys.Stdio.eprintln("--platform must be ios or android")
+                return 2
+            }
             i += 2
         } else if args[i] == "--jsx" && i + 1 < args.len() {
             let .Some(runtime) = parse_jsx(args[i + 1]) else {
@@ -831,6 +935,15 @@ priv fn run_serve(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host, std.os.L
             i += 2
         } else if args[i] == "--no-fast-refresh" {
             fast_refresh = false
+            i += 1
+        } else if args[i] == "--minify" {
+            minify = true
+            i += 1
+        } else if args[i] == "--no-polyfills" {
+            polyfills = false
+            i += 1
+        } else if args[i] == "--no-parallel" {
+            parallel = false
             i += 1
         } else if args[i] == "--cache-dir" && i + 1 < args.len() {
             cache_dir = .Some(args[i + 1].clone())
@@ -849,6 +962,7 @@ priv fn run_serve(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host, std.os.L
         port,
         project_root: resolved_root.clone(),
         main_entry: entry.clone(),
+        on_demand: true,
     }
     let .Ok(server) = (try bp_hmr.HmrServer.bind(move cfg)) else {
         std.sys.Stdio.eprintln("Cannot bind HMR server on ${host}:${port}")
@@ -861,37 +975,31 @@ priv fn run_serve(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host, std.os.L
         return 1
     }
     defer bp_watch.ProjectWatcher.close(move watcher)
-    // One app, or none without `--entry`.
-    let apps: Vec<LiveApp> = []
-    if entry is .Some(entry_rel) {
-        let app = LiveApp {
-            options: BuildOptions {
-                root: resolved_root.clone(),
-                entry_abs: bp_resolver.normalize("${resolved_root}/${entry_rel}"),
-                entry_rel: entry_rel.clone(),
-                platform,
-                jsx,
-                fast_refresh,
-                cache_dir: cache_path(cwd, cache_dir),
-            },
-            state: BuildState.new(),
-            modules: Map.new(),
-            revision: 0,
-            error: .None,
-        }
-        app.refresh(mut server)
-        apps.push(app)
+    let live = LiveRoutes {
+        base: BuildOptions {
+            root: resolved_root.clone(),
+            entry_abs: "",
+            entry_rel: "",
+            jsx,
+            fast_refresh,
+            cache_dir: cache_path(cwd, cache_dir),
+            minify,
+            polyfills,
+            parallel,
+        },
+        routes: Map.new(),
     }
+    if entry is .Some(entry_rel) { live.build(mut server, platform, entry_rel) }
     let .Ok(_) = (try write_line("{\"ready\":true,\"host\":\"${host}\",\"port\":${bound},\"root\":\"${resolved_root}\"}")) else {
         return 1
     }
     while true {
         let .Ok(_) = (try server.step(50)) else { return 1 }
+        live.build_pending(mut server)
         let .Ok(changes) = (try watcher.poll_changes(10)) else {
             return 1
         }
-        if changes.is_empty() { continue }
-        for app in mut apps { app.refresh(mut server) }
+        if !changes.is_empty() { live.refresh_all(mut server) }
     }
     0
 }
@@ -899,7 +1007,7 @@ priv fn run_serve(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host, std.os.L
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
     if args.len() == 0 {
-        std.sys.Stdio.eprintln("Usage: bloodpack resolve|batch|stream|observe|watch-stream|graph-core|link|check|extract|watch|daemon|bundle|serve ...")
+        std.sys.Stdio.eprintln("Usage: bloodpack resolve|batch|stream|observe|watch-stream|graph-core|link|check|extract|watch|daemon|bundle|serve|doctor|trace|cycles|impact ...")
         return 2
     }
     let cmd = args[0]
@@ -908,10 +1016,13 @@ pub fn main() -> u8 needs { std.sys.Host } {
     if cmd == "graph-core" { return run_graph_core(args) }
     if cmd == "extract" { return run_extract(args) }
     if cmd == "watch" { return provide { std.os.Libc } { run_watch(args) } }
-    if cmd == "bundle" { return run_bundle(args) }
+    if cmd == "bundle" { return provide { std.tasks.PoolTasks } { run_bundle(args) } }
     let .Ok(cwd) = (try std.sys.Fs.resolve(".")) else { return 1 }
     if cmd == "daemon" { return run_daemon(args, cwd) }
-    if cmd == "serve" { return provide { std.os.Libc } { run_serve(args, cwd) } }
+    if cmd == "serve" { return provide { std.os.Libc, std.tasks.PoolTasks } { run_serve(args, cwd) } }
+    if cmd == "doctor" || cmd == "trace" || cmd == "cycles" || cmd == "impact" {
+        return provide { std.os.Libc, std.tasks.PoolTasks } { run_diag(args, cwd) }
+    }
     let closest = args.len() == 3 && args[2] == "closest"
     let is_stream = (args.len() <= 2 || closest)
         && (cmd == "stream" || cmd == "observe" || cmd == "watch-stream")

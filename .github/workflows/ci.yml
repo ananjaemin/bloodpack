@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  invariants:
+    name: Pure-Blood & Hygiene Guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify zero C/C++/Obj-C files and zero unsafe/extern in app/ and pkg/
+        run: |
+          if find app pkg -type f \( -name '*.c' -o -name '*.h' -o -name '*.cc' -o -name '*.cpp' -o -name '*.m' -o -name '*.mm' \) | grep -q .; then
+            echo "Found forbidden native C/C++/Obj-C source file!"
+            exit 1
+          fi
+          if grep -rnE '\b(unsafe|extern)\b' app pkg --include='*.blood' | grep -vE '^\s*//' | grep -vE '_tests\.blood:'; then
+            echo "Found forbidden unsafe/extern keyword in Blood sources!"
+            exit 1
+          fi
+          echo "Pure-Blood invariant verified: 0 C/H files, 0 unsafe, 0 extern."
+
+      - name: Verify pure packages keep caps = []
+        run: |
+          for pkg in pkg/graph pkg/extract pkg/sourcemap pkg/transform; do
+            grep -q 'caps: \[\]' "$pkg/package.blood" || {
+              echo "$pkg must keep caps: []!"
+              exit 1
+            }
+          done
+          echo "Capability boundaries verified."
+
+  blood-test:
+    name: Blood Workspace Check & Release Tests
+    runs-on: macos-latest
+    if: vars.BLOOD_INSTALL_URL != ''
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood toolchain
+        env:
+          BLOOD_INSTALL_URL: ${{ vars.BLOOD_INSTALL_URL }}
+        run: |
+          curl -fsSL "$BLOOD_INSTALL_URL" | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, test, and build release binary
+        run: |
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          blood check
+          blood test --release
+          blood build app --release -o ./bloodpack
+          ls -lh ./bloodpack

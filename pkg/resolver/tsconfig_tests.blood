@@ -1,0 +1,137 @@
+namespace bp_resolver
+
+priv fn loaded(root: str) -> TsconfigPaths needs { std.sys.Fs } {
+    load_tsconfig_paths(root) ?? TsconfigPaths { base_url: .None, rules: [], inputs: [] }
+}
+
+test "JSONC loses its mark, comments and trailing commas, but not its strings" {
+    let text = "\u{feff}// head\r\n{ /* one\n two */ \"url\": \"http://x/*y*/,]\", // tail\n \"q\": \"\\\"//\", \"list\": [1, 2, /* c */ ], \"o\": {\"a\":1,// c\n},\n}// end"
+    let .Some(value) = parse_jsonc(text) else { fail std.NotFound {} }
+    assert value.field("url") is .Some(url) && url is .Text(s) && s == "http://x/*y*/,]"
+    assert value.field("q") is .Some(q) && q is .Text(s) && s == "\"//"
+    assert value.field("list") is .Some(list) && list is .Array(items) && items.len() == 2
+    for broken in ["{} /* open", "[,]", "{,}", "[1,,]", "{\"a\":\"\\", "{\"a\": 1 /"] {
+        assert parse_jsonc(broken) is .None
+    }
+}
+
+test "extends takes strings and arrays, packages and configDir" {
+    provide { std.sys.MemFs } {
+        put("/repo", [
+            ("app/tsconfig.json", "{\"extends\": [\"expo/tsconfig.base\", \"./near\", \"../shared\"], \"compilerOptions\": {\"strict\": true,},}"),
+            ("node_modules/expo/tsconfig.base.json", "// Expo\n{\"compilerOptions\": {\"jsx\": \"react-native\", \"paths\": {\"old/*\": [\"./x/*\"]}}}"),
+            ("app/near.json", "{\"compilerOptions\": {\"paths\": {\"lost/*\": [\"./y/*\"]}}}"),
+            ("shared/tsconfig.json", "{\"compilerOptions\": {\"paths\": {\"@/*\": [\"$${configDir}/src/*\"], \"lib/*\": [\"./lib/*\"]}}}"),
+        ])?
+        let cfg = loaded("/repo/app")
+        assert cfg.base_url is .None
+        assert expand_tsconfig_paths(cfg, "@/a") == ["/repo/app/src/a"]
+        assert expand_tsconfig_paths(cfg, "lib/b") == ["/repo/shared/lib/b"]
+        assert expand_tsconfig_paths(cfg, "old/a").is_empty()
+        assert expand_tsconfig_paths(cfg, "lost/a").is_empty()
+        assert cfg.inputs == [
+            "/repo/app/tsconfig.json", "/repo/node_modules/expo/tsconfig.base.json", "/repo/app/near.json", "/repo/shared/tsconfig.json",
+        ]
+    }
+}
+
+test "the child overrides, and an inherited baseUrl stays where it was written" {
+    provide { std.sys.MemFs } {
+        put("/repo", [
+            ("tsconfig.base.json", "{\"compilerOptions\": {\"baseUrl\": \".\", \"paths\": {\"@org/*\": [\"packages/*\"]}}}"),
+            ("apps/a/tsconfig.json", "{\"extends\": \"../../tsconfig.base.json\"}"),
+            ("apps/b/tsconfig.json", "{\"extends\": \"../../tsconfig.base\", \"compilerOptions\": {\"baseUrl\": \"src\"}}"),
+            ("apps/c/jsconfig.json", "{\"extends\": \"@tsconfig/rn/tsconfig.json\"}"),
+            ("node_modules/@tsconfig/rn/tsconfig.json", "{\"compilerOptions\": {\"baseUrl\": \"$${configDir}\"}}"),
+        ])?
+        assert expand_tsconfig_paths(loaded("/repo/apps/a"), "@org/ui") == ["/repo/packages/ui"]
+        assert expand_tsconfig_paths(loaded("/repo/apps/b"), "@org/ui") == ["/repo/apps/b/src/packages/ui"]
+        assert expand_tsconfig_paths(loaded("/repo/apps/c"), "components/Card") == ["/repo/apps/c/components/Card"]
+        assert load_tsconfig_paths("/repo") is .None
+    }
+}
+
+test "circular and broken extends end" {
+    provide { std.sys.MemFs } {
+        put("/app", [
+            ("tsconfig.json", "{\"extends\": [\"./a\", \"./broken\", \"./gone\", \"./tsconfig.json\"], \"compilerOptions\": {\"baseUrl\": \".\"}}"),
+            ("a.json", "{\"extends\": \"./tsconfig\", \"compilerOptions\": {\"paths\": {\"x\": [\"./y\"]}}}"),
+            ("broken.json", "{\"compilerOptions\": "),
+        ])?
+        let cfg = loaded("/app")
+        assert expand_tsconfig_paths(cfg, "x") == ["/app/y"]
+        assert cfg.inputs == ["/app/tsconfig.json", "/app/a.json", "/app/broken.json"]
+    }
+}
+
+test "exact keys, then the longest prefix with the star fallback, then baseUrl" {
+    provide { std.sys.MemFs } {
+        put("/app", [("tsconfig.json", "{\"compilerOptions\": {\"baseUrl\": \"base\", \"paths\": {\"*\": [\"../any/*\"], \"@/*\": [\"../override/*\", \"../src/*\"], \"@/deep/*\": [\"../deep/*\"], \"@/inner\": [\"../exact\"], \"~*\": [\"../tilde/*\"], \"#x/*.js\": [\"../lib/*.ts\"], \"types\": [\"./a.d.ts\"], \"t/*\": [\"./t.d.ts\", \"../t/*\"]}}}")])?
+        let cfg = loaded("/app")
+        assert expand_tsconfig_paths(cfg, "@/inner") == ["/app/exact"]
+        assert expand_tsconfig_paths(cfg, "@/a") == ["/app/override/a", "/app/src/a", "/app/any/@/a"]
+        assert expand_tsconfig_paths(cfg, "@/deep/a") == ["/app/deep/a", "/app/any/@/deep/a"]
+        assert expand_tsconfig_paths(cfg, "~utils/math") == ["/app/tilde/utils/math", "/app/any/~utils/math"]
+        assert expand_tsconfig_paths(cfg, "#x/a.js") == ["/app/lib/a.ts", "/app/any/#x/a.js"]
+        assert expand_tsconfig_paths(cfg, "t/a") == ["/app/t/a", "/app/any/t/a"]
+        assert expand_tsconfig_paths(cfg, "types") == ["/app/any/types"]
+        assert expand_tsconfig_paths(cfg, "other") == ["/app/any/other"]
+        for skipped in ["./a", "../a", "/a", ".", "..", ""] { assert expand_tsconfig_paths(cfg, skipped).is_empty() }
+        put("/base", [("tsconfig.json", "{\"compilerOptions\": {\"baseUrl\": \"./src\", \"paths\": {\"@/*\": [\"*\"]}}}")])?
+        assert expand_tsconfig_paths(loaded("/base"), "a/b") == ["/base/src/a/b"]
+    }
+}
+
+test "a session tries aliases first and falls back to node_modules" {
+    provide { std.sys.MemFs } {
+        put("/app", [
+            ("tsconfig.json", "{\"compilerOptions\": {\"paths\": {\"@/*\": [\"./override/*\", \"./src/*\"], \"@theme\": [\"./src/theme\"], \"both\": [\"./src/both\"], \"only\": [\"./gone\"], \"bad\": [\"./src/bad\"]}}}"),
+            ("src/components/Button.ios.tsx", ""), ("src/components/Button.tsx", ""), ("src/components/index.tsx", ""), ("src/theme.ts", ""),
+            ("src/both.js", ""), ("src/bad/package.json", "{\"main\": \"gone\"}"),
+            ("node_modules/both/index.js", ""), ("node_modules/only/index.js", ""), ("node_modules/bad/index.js", ""),
+            ("node_modules/@/components/Button.js", ""), ("node_modules/dep/index.js", ""),
+        ])?
+        let s = metro()
+        assert required(mut s, "@theme") == "nothing"
+        assert required(mut s, "both") == "/app/node_modules/both/index.js"
+        s.set_tsconfig(load_tsconfig_paths("/app"))
+        assert required(mut s, "@/components/Button") == "/app/src/components/Button.ios.tsx"
+        assert s.resolve("/app", "index.js", "@/components/Button", "android", "import") == .Some("/app/src/components/Button.tsx")
+        assert required(mut s, "@/components") == "/app/src/components/index.tsx"
+        assert required(mut s, "@/components/") == "/app/src/components/index.tsx"
+        assert required(mut s, "@theme") == "/app/src/theme.ts"
+        assert required(mut s, "both") == "/app/src/both.js"
+        assert required(mut s, "only") == "/app/node_modules/only/index.js"
+        assert required(mut s, "bad") == "/app/node_modules/bad/index.js"
+        // A package keeps its own names.
+        assert s.resolve("/app", "/app/node_modules/dep/index.js", "both", "ios", "require") == .Some("/app/node_modules/both/index.js")
+        assert s.resolve("/app", "/app/node_modules/dep/index.js", "@/components/Button", "ios", "require")
+            == .Some("/app/node_modules/@/components/Button.js")
+        s.reset()
+        assert required(mut s, "both") == "/app/src/both.js"
+        s.set_tsconfig(.None)
+        assert required(mut s, "both") == "/app/node_modules/both/index.js"
+    }
+}
+
+test "a filled star never yields a declaration file" {
+    provide { std.sys.MemFs } {
+        put("/app", [("tsconfig.json", "{\"compilerOptions\": {\"baseUrl\": \"base\", \"paths\": {\"@/*\": [\"../src/*.ts\", \"../lib/*\"], \"*\": [\"../any/*.ts\"]}}}")])?
+        let cfg = loaded("/app")
+        assert expand_tsconfig_paths(cfg, "@/foo.d") == ["/app/lib/foo.d"]
+        assert expand_tsconfig_paths(cfg, "@/foo.d.ts") == ["/app/src/foo.d.ts.ts", "/app/any/@/foo.d.ts.ts"]
+        assert expand_tsconfig_paths(cfg, "bar.d").is_empty()
+        put("/base", [("tsconfig.json", "{\"compilerOptions\": {\"baseUrl\": \".\"}}")])?
+        assert expand_tsconfig_paths(loaded("/base"), "types.d.ts").is_empty()
+    }
+}
+
+test "a repeated key in paths takes its last value and keeps its place" {
+    provide { std.sys.MemFs } {
+        put("/app", [("tsconfig.json", "{\"compilerOptions\": {\"paths\": {\"x\": [\"./old\"], \"a*z\": [\"./old/*\"], \"a*\": [\"./other/*\"], \"gone\": [\"./old\"], \"x\": [\"./new\"], \"a*z\": [\"./new/*\"], \"gone\": []}}}")])?
+        let cfg = loaded("/app")
+        assert expand_tsconfig_paths(cfg, "x") == ["/app/new"]
+        assert expand_tsconfig_paths(cfg, "abz") == ["/app/new/b"]
+        assert expand_tsconfig_paths(cfg, "gone").is_empty()
+    }
+}

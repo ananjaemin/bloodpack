@@ -9,6 +9,15 @@ pub struct ServerConfig {
     pub main_entry: Option<str> = .None
     pub max_symbolicate_bytes: u64 = 1_048_576
     pub heartbeat_ms: u64 = 5000
+    /// Whether a request for a bundle that was never built waits for the caller to build it, instead
+    /// of failing. See `HmrServer.take_pending_builds`.
+    pub on_demand: bool = false
+}
+
+/// A bundle that clients wait for.
+pub struct BuildTarget {
+    pub entry: str
+    pub platform: str
 }
 
 /// The last patch of a route, as the frames to send. It serves a client that misses the edit between
@@ -53,6 +62,8 @@ priv const MAX_HEAD: u64 = 16_384
 priv const MAX_CLIENTS: u64 = 256
 /// How many routes one `HMRClient` follows. Entry points past this get no updates.
 priv const MAX_KEYS: u64 = 64
+/// How many builds may be queued at once. A bundle past this is answered as not there.
+priv const MAX_BUILDS: u64 = 32
 priv const RECV_CHUNK: u64 = 65_536
 priv const REQUEST_NS: u64 = 30_000_000_000
 priv const CLOSING_NS: u64 = 5_000_000_000
@@ -69,6 +80,31 @@ priv fn take_state(mut store: BundleStore, platform: str, entry: str) -> RouteSt
         .Some(state) => state,
         .None => RouteState { entry: entry.clone(), platform: platform.clone() },
     }
+}
+
+/// Whether a build of the route has ended, well or not.
+priv fn is_built(store: BundleStore, key: str) -> bool {
+    store.routes.get_view(key) is .Some(state) && (state.has_bundle || state.error is .Some(_))
+}
+
+/// The builds that clients wait for.
+priv struct BuildQueue {
+    /// Not handed to the caller yet.
+    pending: Vec<BuildTarget>
+    /// The route keys that `take_pending_builds` handed out and `flush_waiting` has not ended.
+    in_flight: Set<str>
+}
+
+/// Queues the build of `key`, unless it is queued or running already. `false` when the queue is full.
+priv fn queue_build(mut builds: BuildQueue, key: str) -> bool {
+    if builds.in_flight.contains(key) { return true }
+    for i in 0..builds.pending.len() {
+        if route_key(builds.pending[i].platform, builds.pending[i].entry) == key { return true }
+    }
+    if builds.pending.len() >= MAX_BUILDS { return false }
+    let parts = key.split(":")
+    builds.pending.push(BuildTarget { entry: parts[1].clone(), platform: parts[0].clone() })
+    true
 }
 
 /// Stores a finished build. A new revision drops the kept patch, and any build error ends.
@@ -110,6 +146,8 @@ priv enum ConnKind {
     Http
     /// A request whose chunked body is arriving in `chunks`.
     Body
+    /// A request for a bundle or map that is not built yet, kept in `waiting_route`.
+    WaitingRoute
     /// The last bytes are queued. Input is thrown away until the peer closes.
     Closing
     /// A hot client that reads Metro's messages.
@@ -128,6 +166,8 @@ priv enum Watching {
     Read
     ReadWrite
     Write
+    /// Not in the readiness queue.
+    Nothing
 }
 
 priv struct Conn {
@@ -139,6 +179,10 @@ priv struct Conn {
     key: str = ""
     /// The routes that an `HMRClient` registered.
     keys: Vec<str> = []
+    /// The routes that an `HMRClient` registered and that are not built yet. `flush_waiting` moves
+    /// them to `keys`, so nothing about a route is sent before its `bundle-registered`.
+    waiting_keys: Vec<str> = []
+    waiting_route: Option<Route> = .None
     message: WsMessage = WsMessage {}
     chunks: Option<ChunkedBody> = .None
     /// When the connection is dropped, or 0 for never.
@@ -156,6 +200,7 @@ pub struct HmrServer {
     priv poller: std.sys.Poller
     priv conns: Map<i32, Conn>
     priv next_beat: u64
+    priv builds: BuildQueue
     pub store: BundleStore
 }
 
@@ -190,6 +235,7 @@ pub fn HmrServer.bind(move config: ServerConfig) -> HmrServer
         config, root, listener, port, poller,
         conns: Map.new(),
         next_beat,
+        builds: BuildQueue { pending: [], in_flight: Set.new() },
         store: BundleStore { routes: Map.new(), scripts: Map.new() },
     }
 }
@@ -239,23 +285,35 @@ priv fn flush(mut poller: std.sys.Poller, fd: i32, mut c: Conn) -> bool needs { 
                 c.shut = true
                 std.sys.Net.shutdown_write(handle) ?? ()
             }
-        } else if c.peer_done {
+        } else if c.peer_done && c.kind != .WaitingRoute {
             return false
         }
     } else if c.sent > MAX_HEAD * 64 {
         c.outbox.consume(c.sent)
         c.sent = 0
     }
-    // A peer that stopped sending stays readable, so only writing is watched then.
-    let want: Watching = if pending(c) == 0 { .Read } else if c.peer_done { .Write } else { .ReadWrite }
+    // A peer that stopped sending stays readable, so only writing is watched then, and nothing while
+    // it waits for a build.
+    let want: Watching = if pending(c) == 0 {
+        if c.peer_done && c.kind == .WaitingRoute { .Nothing } else { .Read }
+    } else if c.peer_done { .Write } else { .ReadWrite }
     if want == c.watching { return true }
+    let absent = c.watching == .Nothing
     c.watching = want
     let interest = match want {
+        .Nothing => {
+            std.sys.Poll.deregister(mut poller, fd) ?? ()
+            return true
+        },
         .Read => std.sys.Interest.of(.Readable),
         .Write => std.sys.Interest.of(.Writable),
         .ReadWrite => std.sys.Interest.of(.Readable).with(.Writable),
     }
     try {
+        if absent {
+            std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: fd.to_u64() }, interest)?
+            return true
+        }
         std.sys.Poll.modify(mut poller, fd, std.sys.Token { raw: fd.to_u64() }, interest)?
         true
     } catch {
@@ -598,8 +656,18 @@ priv fn upgrade(route: Route, ws_key: str, mut c: Conn, now: u64, store: BundleS
     }
 }
 
-/// Answers the HTTP request in the inbox once it has arrived.
-priv fn on_request(mut c: Conn, now: u64, config: ServerConfig, port: u16, root: str, store: BundleStore)
+/// The key of the bundle or map that a route asks for.
+priv fn built_key(route: Route) -> Option<str> {
+    match route {
+        .Bundle { key, .. } => .Some(key.clone()),
+        .SourceMap { key, .. } => .Some(key.clone()),
+        _ => .None,
+    }
+}
+
+/// Answers the HTTP request in the inbox once it has arrived, or keeps it until its bundle is built.
+priv fn on_request(mut c: Conn, now: u64, config: ServerConfig, port: u16, root: str, store: BundleStore,
+                   mut builds: BuildQueue)
     needs { std.sys.Net, std.sys.Fs } {
     let have = c.inbox.len()
     let at = std.bytes.find(c.inbox, 0, have, "\r\n\r\n")
@@ -664,7 +732,15 @@ priv fn on_request(mut c: Conn, now: u64, config: ServerConfig, port: u16, root:
                 .None => refuse(mut c, now, "403 Forbidden", "Forbidden"),
             }
         },
-        _ => serve_route(found, mut c, now, store, root),
+        _ => {
+            if config.on_demand && built_key(found) is .Some(key) && !is_built(store, key) && queue_build(mut builds, key) {
+                c.kind = .WaitingRoute
+                c.waiting_route = .Some(found)
+                c.deadline = now + REQUEST_NS
+                return
+            }
+            serve_route(found, mut c, now, store, root)
+        },
     }
 }
 
@@ -681,9 +757,35 @@ priv fn entry_point_key(url: str, main_entry: Option<str>) -> Option<str> {
     .Some(key.clone())
 }
 
+/// Writes the answer to the registration of `key`: what ends in an error to `errors`, the rest to
+/// `out`.
+priv fn answer_entry_point(key: str, store: BundleStore, mut out: std.bytes.Bytes, mut errors: Vec<u8>) {
+    let found = store.routes.get_view(key)
+    if found is .Some(state) && state.error is .Some(text) {
+        let registered = encode_text(bundle_registered_json())
+        errors.append_copy(registered)
+        let frame = encode_text(text)
+        errors.append_copy(frame)
+    } else if found is .Some(state) && state.has_bundle {
+        let registered = encode_text(bundle_registered_json())
+        out.push_bytes(registered)
+        let start = encode_text(update_start_json(true))
+        out.push_bytes(start)
+        let done = encode_text(update_done_json())
+        out.push_bytes(done)
+    } else {
+        let parts = key.split(":")
+        let platform: str = parts[0].clone()
+        let entry: str = parts[1].clone()
+        let missing = encode_text(error_json("GraphNotFoundError", "The bundle for $entry ($platform) was not found"))
+        errors.append_copy(missing)
+    }
+}
+
 /// Answers one message of an `HMRClient`. `false` when it is not one the client may send, or when it
 /// names more bundles than a client may follow.
-priv fn on_rn_message(mut c: Conn, payload: [u8], store: BundleStore, main_entry: Option<str>) -> bool {
+priv fn on_rn_message(mut c: Conn, payload: [u8], store: BundleStore, config: ServerConfig,
+                      mut builds: BuildQueue) -> bool {
     let .Some(message) = rn_message(payload) else { return false }
     let urls: Vec<str> = match message {
         .Log => [],
@@ -692,44 +794,33 @@ priv fn on_rn_message(mut c: Conn, payload: [u8], store: BundleStore, main_entry
     // All are read first, so a refused message registers nothing.
     let keys: Vec<str> = []
     for url in urls {
-        let .Some(key) = entry_point_key(url, main_entry) else { return false }
+        let .Some(key) = entry_point_key(url, config.main_entry) else { return false }
         keys.push(key.clone())
     }
-    // Counted before anything changes. A bundle that the store does not know is not followed.
+    // Counted before anything changes. A bundle that is neither built nor awaited is not followed.
     let added: Vec<str> = []
+    let awaited: Vec<str> = []
     for key in keys {
-        if c.keys.contains(key) || added.contains(key) { continue }
-        if store.routes.get_view(key) is .Some(state) && (state.has_bundle || state.error is .Some(_)) {
+        if c.waiting_keys.contains(key) || added.contains(key) || awaited.contains(key) { continue }
+        if !is_built(store, key) {
+            if config.on_demand { awaited.push(key.clone()) }
+        } else if !c.keys.contains(key) {
             added.push(key.clone())
         }
     }
-    if c.keys.len() + added.len() > MAX_KEYS { return false }
+    if c.keys.len() + c.waiting_keys.len() + added.len() + awaited.len() > MAX_KEYS { return false }
     for key in added { c.keys.push(key.clone()) }
+    for key in awaited {
+        if queue_build(mut builds, key) { c.waiting_keys.push(key.clone()) }
+    }
     // `HMRClient` forgets its compile error on `update-start`, so every error goes after the last one.
     let errors: Vec<u8> = []
     for key in keys {
         // A client that reads no answers must not grow the queue.
         if pending(c) + errors.len() > MAX_PENDING { return false }
-        let found = store.routes.get_view(key)
-        if found is .Some(state) && state.error is .Some(text) {
-            let registered = encode_text(bundle_registered_json())
-            errors.append_copy(registered)
-            let frame = encode_text(text)
-            errors.append_copy(frame)
-        } else if found is .Some(state) && state.has_bundle {
-            let registered = encode_text(bundle_registered_json())
-            c.outbox.push_bytes(registered)
-            let start = encode_text(update_start_json(true))
-            c.outbox.push_bytes(start)
-            let done = encode_text(update_done_json())
-            c.outbox.push_bytes(done)
-        } else {
-            let parts = key.split(":")
-            let platform: str = parts[0].clone()
-            let entry: str = parts[1].clone()
-            let missing = encode_text(error_json("GraphNotFoundError", "The bundle for $entry ($platform) was not found"))
-            errors.append_copy(missing)
-        }
+        // `flush_waiting` answers these.
+        if c.waiting_keys.contains(key) { continue }
+        answer_entry_point(key, store, mut c.outbox, mut errors)
     }
     c.outbox.push_bytes(errors)
     true
@@ -738,7 +829,7 @@ priv fn on_rn_message(mut c: Conn, payload: [u8], store: BundleStore, main_entry
 /// Reads the frames a WebSocket client sent: pings are answered and a close is returned, also
 /// between the fragments of a message. A `/hot?entry=` or `/rattle-hot` client has nothing else to
 /// say; an `HMRClient` registers its bundles and logs; commands on `/message` are ignored.
-priv fn on_frames(mut c: Conn, now: u64, store: BundleStore, main_entry: Option<str>) {
+priv fn on_frames(mut c: Conn, now: u64, store: BundleStore, config: ServerConfig, mut builds: BuildQueue) {
     let limit: u64 = if is_hot(c.kind) { 1024 } else if c.kind == .RnHot { 65_536 } else { 1_048_576 }
     while is_hot(c.kind) || c.kind == .RnHot || c.kind == .Message {
         match decode_client_frame(c.inbox.view_of(), limit) {
@@ -767,7 +858,7 @@ priv fn on_frames(mut c: Conn, now: u64, store: BundleStore, main_entry: Option<
                             .Partial => .None,
                             .Message { opcode, payload } => {
                                 let allowed = c.kind == .Message
-                                    || (c.kind == .RnHot && opcode == .Text && on_rn_message(mut c, payload, store, main_entry))
+                                    || (c.kind == .RnHot && opcode == .Text && on_rn_message(mut c, payload, store, config, mut builds))
                                 if allowed { .None } else { .Some(1008) }
                             },
                             .Invalid { code } => .Some(code),
@@ -803,12 +894,12 @@ priv fn on_conn(mut s: HmrServer, fd: i32, readable: bool, failed: bool, now: u6
         if got is .Some(n) && n == 0 { c.peer_done = true }
     }
     if alive {
-        if c.kind == .Http { on_request(mut c, now, s.config, s.port, s.root, s.store) }
+        if c.kind == .Http { on_request(mut c, now, s.config, s.port, s.root, s.store, mut s.builds) }
         if c.kind == .Body { on_body(mut c, now, s.config, s.store) }
         if is_hot(c.kind) || c.kind == .RnHot || c.kind == .Message {
-            on_frames(mut c, now, s.store, s.config.main_entry)
+            on_frames(mut c, now, s.store, s.config, mut s.builds)
         }
-        if c.kind == .Closing { c.inbox.clear() }
+        if c.kind == .Closing || c.kind == .WaitingRoute { c.inbox.clear() }
         // A request that can't complete any more, or a socket nobody reads.
         if c.peer_done && (c.kind == .Http || c.kind == .Body) && pending(c) == 0 { alive = false }
     }
@@ -902,13 +993,33 @@ priv fn update_frames(revision: str, added_json: str, modified_json: str, delete
 }
 
 priv fn expire(mut s: HmrServer, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    // `flush_waiting` has no clock, so the limit of what it answered starts here.
+    let answered: Vec<i32> = []
+    for fd in s.conns.keys_view() {
+        if s.conns.get_view(fd) is .Some(c) && c.kind == .Closing && c.deadline == 0 { answered.push(fd) }
+    }
+    for fd in answered {
+        let .Some(c) = s.conns.remove(fd) else { continue }
+        c.deadline = now + CLOSING_NS
+        s.conns.insert(fd, move c)
+    }
     let late: Vec<i32> = []
     for fd in s.conns.keys_view() {
         if s.conns.get_view(fd) is .Some(c) && c.deadline != 0 && now >= c.deadline { late.push(fd) }
     }
     for fd in late {
-        let _ = s.conns.remove(fd)
-        drop_conn(mut s.poller, fd)
+        let .Some(c) = s.conns.remove(fd) else { continue }
+        let alive = false
+        if c.kind == .WaitingRoute {
+            c.waiting_route = .None
+            refuse(mut c, now, "504 Gateway Timeout", "Build timed out")
+            alive = flush(mut s.poller, fd, mut c)
+        }
+        if alive {
+            s.conns.insert(fd, move c)
+        } else {
+            drop_conn(mut s.poller, fd)
+        }
     }
 }
 
@@ -953,6 +1064,87 @@ pub fn HmrServer.step(mut s: HmrServer, timeout_ms: u64) -> u64
     expire(mut s, now)
     heartbeat(mut s, now)
     ready.len()
+}
+
+/// Takes the bundles that clients wait for, each once. The caller builds each one, stores it with
+/// `set_bundle` or `publish_error`, and then calls `flush_waiting` for it. Until that call, the same
+/// bundle is not handed out again, also when nothing was stored. With `on_demand` off there are none.
+pub fn HmrServer.take_pending_builds(mut s: HmrServer) -> Vec<BuildTarget> {
+    let taken: Vec<BuildTarget> = []
+    for target in s.builds.pending {
+        s.builds.in_flight.insert(route_key(target.platform, target.entry))
+        taken.push(BuildTarget { entry: target.entry.clone(), platform: target.platform.clone() })
+    }
+    s.builds.pending = []
+    taken
+}
+
+/// Answers a waiting request from the store. A map of a build that failed gets the error too.
+priv fn answer_waiting(route: Route, key: str, mut c: Conn, store: BundleStore, root: str)
+    needs { std.sys.Fs } {
+    if store.routes.get_view(key) is .Some(state) && state.error is .Some(_) {
+        respond(mut c, 0, "500 Internal Server Error", "application/json; charset=utf-8", "", state.error_body)
+    } else {
+        serve_route(route, mut c, 0, store, root)
+    }
+    // The build may have taken long, so the next `step` starts the limit.
+    c.deadline = 0
+}
+
+/// Answers every client that waits for a route with what the store now holds: the bundle, the error
+/// of its build, or that it is not there.
+pub fn HmrServer.flush_waiting(mut s: HmrServer, platform: str, entry: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let key = route_key(platform, entry)
+    let _ = s.builds.in_flight.remove(key)
+    // The caller may have built a queued route without taking it.
+    let left: Vec<BuildTarget> = []
+    for target in s.builds.pending {
+        if route_key(target.platform, target.entry) != key {
+            left.push(BuildTarget { entry: target.entry.clone(), platform: target.platform.clone() })
+        }
+    }
+    s.builds.pending = left
+    let fds: Vec<i32> = []
+    for fd in s.conns.keys_view() {
+        let .Some(c) = s.conns.get_view(fd) else { continue }
+        let asked = c.kind == .WaitingRoute && c.waiting_route is .Some(route) && built_key(route) is .Some(wanted) && wanted == key
+        if asked || (c.kind == .RnHot && c.waiting_keys.contains(key)) { fds.push(fd) }
+    }
+    for fd in fds {
+        let .Some(c) = s.conns.remove(fd) else { continue }
+        let alive = true
+        if c.kind == .WaitingRoute {
+            if c.waiting_route.take() is .Some(route) { answer_waiting(route, key, mut c, s.store, s.root) }
+        } else if pending(c) > MAX_PENDING {
+            alive = false
+        } else {
+            let waiting: Vec<str> = []
+            for other in c.waiting_keys {
+                if other != key { waiting.push(other.clone()) }
+            }
+            c.waiting_keys = waiting
+            let errors: Vec<u8> = []
+            answer_entry_point(key, s.store, mut c.outbox, mut errors)
+            if errors.is_empty() {
+                // The `update-start` made `HMRClient` forget the errors of its other bundles.
+                for other in c.keys {
+                    if s.store.routes.get_view(other) is .Some(state) && state.error is .Some(text) {
+                        let frame = encode_text(text)
+                        errors.append_copy(frame)
+                    }
+                }
+            }
+            c.outbox.push_bytes(errors)
+            if is_built(s.store, key) && !c.keys.contains(key) { c.keys.push(key.clone()) }
+        }
+        if alive { alive = flush(mut s.poller, fd, mut c) }
+        if alive {
+            s.conns.insert(fd, move c)
+        } else {
+            drop_conn(mut s.poller, fd)
+        }
+    }
 }
 
 /// Sends an update from `base_revision` to `revision` to the clients of a route, and keeps it for a

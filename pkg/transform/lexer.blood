@@ -57,6 +57,11 @@ priv fn quoted(s: str, start: u64, quote: u8) -> u64 {
     }
     if quote == 47 { start } else { i }
 }
+// A decimal such as ?.5 starts a conditional arm, even without whitespace.
+priv fn optional_chain(t:Vec<Token>,i:u64) -> bool {
+    let c = byte(t[i+2].raw,0)
+    t[i+1].raw == "." && !(t[i+1].end == t[i+2].start && c >= 48 && c <= 57)
+}
 priv fn expression_start(p: str) -> bool {
     p == "" || p == "return" || p == "throw" || p == "case" || p == "yield" || p == "await" ||
     p == "else" || p == "do" || p == "typeof" || p == "void" || p == "default" || p == "in" || p == "of" ||
@@ -245,9 +250,9 @@ priv fn scan(mut l: Lexer,s: str,nested: bool) {
         }
         let k = l.tokens.len()-1
         let open = l.tokens[k].pair
-        let expr = expression_start(l.tokens[k].raw) ||
+        let expr = expression_start(l.tokens[k].raw) || l.tokens[k].raw == "/" ||
             (l.tokens[k].raw == ")" && open > 0 && control(l.tokens[open-1].raw))
-        if c == 60 && l.jsx && expr && (word(d) || d == 62) {
+        if c == 60 && l.jsx && expr && l.tokens[k].raw != "<" && (word(d) || d == 62) {
             if l.work == 0 { emit(mut l,s,s.len(),""); return }
             let h = j
             while word(byte(s,h)) { h += 1 }
@@ -261,7 +266,8 @@ priv fn scan(mut l: Lexer,s: str,nested: bool) {
             if j == i+1 || byte(s,j-1) != c { emit(mut l,s,s.len(),""); return }
         }
         else if c == 46 && d == 46 && byte(s,j+1) == 46 { j += 2 }
-        else if c == 47 && (expr || l.tokens[k].raw == "}") {
+        else if c == 47 && (expr || l.tokens[k].raw == "}" ||
+            k >= 2 && l.line > l.tokens[k].line && variable(l.tokens[k-1].raw) && word(byte(l.tokens[k].raw,0))) {
             j = quoted(s,j,47)
             while j > i+1 && word(byte(s,j)) { j += 1 }
         } else if c == 61 && d == 62 || c == d && (c == 43 || c == 45) { j += 1 }

@@ -1,0 +1,176 @@
+namespace bp_transform
+
+// Only evaluate a complete condition. A literal embedded in a larger
+// expression (e.g. typeof x === "string") is not a constant condition.
+priv fn truth(t:Vec<Token>,start:u64,end:u64) -> Option<bool> {
+    let a = start
+    let b = end
+    let invert = false
+    while a < b {
+        if t[a].raw == "(" && t[a].pair == b-1 { a += 1; b -= 1 }
+        else if t[a].raw == "!" && (a+2 == b || t[a+1].raw == "(" && t[a+1].pair == b-1 || t[a+1].raw == "!") {
+            invert = !invert
+            a += 1
+        } else { break }
+    }
+    let x = t[a].raw
+    if a+1 == b && (x == "true" || x == "false") { return .Some((x == "true") != invert) }
+    if a+5 != b || (t[a+1].raw != "=" && t[a+1].raw != "!") || t[a+2].raw != "=" || t[a+3].raw != "=" { return .None }
+    let y = t[a+4].raw
+    let same = x == y
+    if literal(x) && literal(y) {
+        if cooked(x) is .Some(left) {
+            if cooked(y) is .Some(right) { same = left == right } else { return .None }
+        } else { return .None }
+    } else if !(x == "true" || x == "false") || !(y == "true" || y == "false") { return .None }
+    .Some((same == (t[a+1].raw == "=")) != invert)
+}
+
+// Return the exclusive end only for chains made entirely of blocks.
+priv fn branch_end(t:Vec<Token>,start:u64) -> u64 {
+    let i = start
+    while t[i].raw == "if" && t[i+1].raw == "(" {
+        i = next_token(t,i+1)
+        if t[i].raw != "{" { return start }
+        i = next_token(t,i)
+        if t[i].raw != "else" { return i }
+        i += 1
+    }
+    if t[i].raw == "{" { next_token(t,i) } else { start }
+}
+
+priv fn conditional(t:Vec<Token>,a:u64) -> (u64,u64,u64) {
+    let prev = t[a-1].raw
+    if !(prev == "=" && (a < 3 || t[a-2].raw != "=" && t[a-2].raw != "!" && t[a-2].raw != "<" && t[a-2].raw != ">") ||
+        prev == "(" || prev == "[" || prev == "," || prev == ":" || prev == "return" ||
+        prev == "=>" || prev == ";" || prev == "" || prev == "?" && a >= 3 && t[a-2].raw != "?") { return (a,a,a) }
+    let q = a
+    while t[q].raw == "!" { q += 1 }
+    q = next_token(t,q)
+    if (t[q].raw == "=" || t[q].raw == "!") && t[q+1].raw == "=" && t[q+2].raw == "=" { q += 4 }
+    if t[q].raw != "?" || optional_chain(t,q) || t[q+1].raw == "?" { return (a,a,a) }
+    let i = q+1
+    let colon = q
+    let depth:u64 = 0
+    while i < t.len()-8 {
+        let p = t[i].raw
+        if p == ";" || p == "," || p == ")" || p == "]" || p == "}" { break }
+        if p == "?" && t[i+1].raw == "?" { i += 2; continue }
+        if p == "?" && !optional_chain(t,i) { depth += 1 }
+        if p == ":" {
+            if depth > 0 { depth -= 1 }
+            else if colon == q { colon = i }
+            else { break }
+        }
+        // Do not absorb a following ASI-separated statement into an arm.
+        if i > q+1 && t[i].line > t[i-1].line && !expression_start(t[i-1].raw) &&
+           (word(byte(p,0)) || literal(p) || p == "++" || p == "--" || p == "{") {
+            if variable(p) || p == "return" || p == "function" || p == "class" || p == "if" { break }
+            return (a,a,a)
+        }
+        i = next_token(t,i)
+    }
+    if colon == q || i <= colon+1 { return (a,a,a) }
+    (q,colon,i)
+}
+
+priv fn needs_gap(x:str,y:str) -> bool {
+    let a = x.byte(x.len()-1)
+    let b = y.byte(0)
+    if word(a) && word(b) || a >= 48 && a <= 57 && b == 46 { return true }
+    if x.starts_with("/") && word(b) { return true }
+    if a == b && (a == 43 || a == 45 || a == 47 || a == 42 || a == 38 || a == 124 ||
+       a == 63 || a == 60 || a == 62 || a == 46) { return true }
+    x == "!" && y == "--" || a == 47 && b == 42 || a == 63 && b == 46 || a == 60 && b == 33 || x == "--" && b == 62 ||
+        b == 61 && !word(a) || a == 61 && b == 62
+}
+
+// Conservatively retain declarations, including Annex B block functions.
+priv fn hoisted(t:Vec<Token>,start:u64,end:u64) -> bool {
+    for j in start..end {
+        if t[j].raw == "var" || t[j].raw == "function" { return true }
+    }
+    false
+}
+priv fn compact(input:ResultCode,json:bool) -> ResultCode {
+    let s = input.text
+    let t = lex(s,false)
+    let limit = t.len()-8
+    // Forward jumps discard dead ranges without rescanning or copying the live
+    // body. Nested ternaries can share the same closing token.
+    let jump = Vec.filled<u64>(t.len(),0)
+    let close = Vec.filled<u64>(t.len(),0)
+    let lines:Vec<i64> = [0]
+    let out = ""
+    let i:u64 = 1
+    let last:u64 = 0
+    let prev = ""
+    while i <= limit {
+        if close[i] > 0 {
+            for _ in 0..close[i] { out.push(")") }
+            prev = ")"
+        }
+        if i == limit { break }
+        if jump[i] > i { i = jump[i]; continue }
+        let p = t[i].raw
+        if p == "if" && t[i+1].raw == "(" && prev != "." && prev != "#" {
+            let body = next_token(t,i+1)
+            if t[body].raw == "{" && truth(t,i+2,body-1) is .Some(taken) {
+                let after = next_token(t,body)
+                if !taken && !hoisted(t,body,after) {
+                    if t[after].raw == "else" {
+                        let first = t[after+1].raw
+                        if t[i].line > t[last].line && (value_end(t,last) || prev == "}") &&
+                           (first == "(" || first == "[" || first == "+" || first == "-" || first.starts_with("/") || first.starts_with("`")) {
+                            out.push(";")
+                            prev = ";"
+                        }
+                        i = after+1
+                    }
+                    else {
+                        // Leave an empty statement for an enclosing loop, label
+                        // or unbraced if, and preserve an earlier ASI boundary.
+                        if !prev.is_empty() && prev != ";" && prev != "{" && prev != "}" { out.push(";"); prev = ";" }
+                        i = after
+                    }
+                    continue
+                }
+                if taken && t[after].raw != "else" { i = body; continue }
+                let end = branch_end(t,after+1)
+                if taken && end > after+1 && !hoisted(t,after+1,end) { jump[after] = end; i = body; continue }
+            }
+        }
+        let (q,colon,end) = conditional(t,i)
+        if q > i && truth(t,i,q) is .Some(taken) {
+            if !out.is_empty() && t[i].line > t[last].line { out.push("\n"); lines.push((t[i].line-1).to_i64()) }
+            out.push("(")
+            prev = "("
+            last = i
+            close[end] += 1
+            if taken { jump[colon] = end; i = q+1 } else { i = colon+1 }
+            continue
+        }
+        let raw = s[t[i].start..t[i].end].clone()
+        if raw.is_empty() { return input.clone() }
+        if t[i].interpolation {
+            append_span(mut out,mut lines,s[t[last].end..t[i].start].clone(),t[last].line)
+        } else if !prev.is_empty() && t[last].end < t[i].start {
+            // Keep ambiguous line breaks, including restricted productions
+            // and continuations starting with a call or index expression.
+            let gap = s[t[last].end..t[i].start]
+            if !json && line_count(gap) > 1 && prev != ";" && prev != "{" && p != "}" && prev != "," {
+                out.push("\n")
+                lines.push((t[i].line-1).to_i64())
+            } else if needs_gap(prev,raw) { out.push(" ") }
+        }
+        append_span(mut out,mut lines,raw,t[i].line)
+        prev = raw
+        last = i
+        i += 1
+    }
+    for k in 0..lines.len() {
+        let index = lines[k].to_u64()
+        if index < input.lines.len() { lines[k] = input.lines[index] }
+    }
+    ResultCode {text:out,esm:input.esm,lines}
+}

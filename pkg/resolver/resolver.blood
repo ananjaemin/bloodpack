@@ -180,6 +180,8 @@ priv enum Probe {
     Exact(str)
     Source(str)
     Legacy(str)
+    /// A target of `paths`, and whether it must be a directory. A failure leaves the plan going.
+    Alias(str, bool)
 }
 
 /// Adds the steps for one path, and answers where the package map leads. Directories wait until
@@ -417,6 +419,11 @@ priv fn probe_files(mut files: FileMap, mut cache: Cache, probes: Vec<Probe>, pl
             .Exact(path) => probe_exact(mut files, mut cache, path, platform),
             .Source(base) => probe_source(mut files, mut cache, base, platform),
             .Legacy(base) => probe_legacy(mut files, mut cache, base, platform),
+            .Alias(path, directory) => {
+                let next: Vec<Probe> = []
+                module_probes(mut files, mut cache, path, directory, mut next)
+                found_or_next(probe_files(mut files, mut cache, next, platform))
+            }
         }
         match found {
             .File(path) => return .Some(path),
@@ -470,12 +477,29 @@ pub struct Session {
     priv search: Search
     priv files: FileMap
     priv cache: Cache
+    priv tsconfig: Option<TsconfigPaths>
 }
 
 /// `extensions` replaces Metro's list, separated by commas and in search order. `closest` follows
 /// the order of Expo for package maps and nested manifests.
 pub fn Session.new(extensions: Option<str>, closest: bool) -> Session {
-    Session { search: new_search(), files: FileMap.new(extensions), cache: new_cache(closest) }
+    Session { search: new_search(), files: FileMap.new(extensions), cache: new_cache(closest), tsconfig: .None }
+}
+
+/// Applies the `paths` of an app to the bare requests of its own files, before `node_modules`.
+/// `reset` keeps them, so load them again when one of their inputs changes.
+pub fn Session.set_tsconfig(mut s: Session, move config: Option<TsconfigPaths>) {
+    s.tsconfig = config
+    s.search = new_search()
+}
+
+/// Packages do not see the aliases of the app.
+priv fn alias_probes(tsconfig: Option<TsconfigPaths>, dir: str, request: str) -> Vec<Probe> {
+    let probes: Vec<Probe> = []
+    let .Some(cfg) = tsconfig else { return probes }
+    if "$dir/".contains("/node_modules/") { return probes }
+    for path in expand_tsconfig_paths(cfg, request) { probes.push(.Alias(path.clone(), request.ends_with("/"))) }
+    probes
 }
 
 /// Starts a new snapshot. Nothing that was read before is used again.
@@ -495,7 +519,14 @@ pub fn Session.resolve(mut s: Session, cwd: str, from: str, request: str, platfo
     let known = if import { s.search.dirs[id].imports.get_view_str(request) } else { s.search.dirs[id].commonjs.get_view_str(request) }
     if known is .Some(probes) { return probe_files(mut s.files, mut s.cache, probes, platform) }
     let dir = s.search.dirs[id].path.clone()
-    let probes = plan(mut s.files, mut s.cache, dir, mut s.search.dirs[id].roots, request, mode)?
+    let probes = alias_probes(s.tsconfig, dir, request)
+    let planned = plan(mut s.files, mut s.cache, dir, mut s.search.dirs[id].roots, request, mode)
+    if probes.is_empty() {
+        probes = planned?
+    } else if planned is .Some(rest) {
+        // A name that is no package, like `@theme`, can still be an alias.
+        probes.append_move(rest)
+    }
     let found = probe_files(mut s.files, mut s.cache, probes, platform)
     if import {
         s.search.dirs[id].imports.insert(request.clone(), probes)

@@ -21,7 +21,7 @@ priv fn module_named(modules: Vec<bp_bundle.BundleModule>, rel_path: str) -> bp_
 }
 
 test "circular modules are numbered from the entry and mapped to their sources" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bp-app-")?
         defer { let _ = try std.r#test.TempDir.close(move dir) }
         let root = std.sys.Fs.resolve(dir.path())?
@@ -42,7 +42,7 @@ test "circular modules are numbered from the entry and mapped to their sources" 
 }
 
 test "IDs last while a module stays, and a module that comes back gets a new one" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bp-app-")?
         defer { let _ = try std.r#test.TempDir.close(move dir) }
         let root = std.sys.Fs.resolve(dir.path())?
@@ -70,7 +70,7 @@ test "IDs last while a module stays, and a module that comes back gets a new one
 }
 
 test "a failed build keeps the IDs of the last one" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bp-app-")?
         defer { let _ = try std.r#test.TempDir.close(move dir) }
         let root = std.sys.Fs.resolve(dir.path())?
@@ -88,7 +88,7 @@ test "a failed build keeps the IDs of the last one" {
 }
 
 test "the JSX runtime is a dependency only of modules with JSX" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bp-app-")?
         defer { let _ = try std.r#test.TempDir.close(move dir) }
         let root = std.sys.Fs.resolve(dir.path())?
@@ -108,7 +108,7 @@ test "the JSX runtime is a dependency only of modules with JSX" {
 }
 
 test "an app without React bundles only without automatic JSX" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bp-app-")?
         defer { let _ = try std.r#test.TempDir.close(move dir) }
         let root = std.sys.Fs.resolve(dir.path())?
@@ -120,7 +120,7 @@ test "an app without React bundles only without automatic JSX" {
 }
 
 test "disabled and weak modules and images have virtual modules" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bp-app-")?
         defer { let _ = try std.r#test.TempDir.close(move dir) }
         let root = std.sys.Fs.resolve(dir.path())?
@@ -138,7 +138,7 @@ test "disabled and weak modules and images have virtual modules" {
 }
 
 test "a transform from the disk gives the same bundle, and a damaged one is made again" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bp-app-")?
         defer { let _ = try std.r#test.TempDir.close(move dir) }
         let root = std.sys.Fs.resolve(dir.path())?
@@ -178,7 +178,7 @@ priv fn contexts_of(modules: Vec<bp_bundle.BundleModule>) -> Vec<bp_bundle.Bundl
 
 @timeout(ms: 90000)
 test "require.context runs in a bundle, and follows files that come and go" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bp-app-")?
         defer { let _ = try std.r#test.TempDir.close(move dir) }
         let root = std.sys.Fs.resolve(dir.path())?
@@ -264,7 +264,7 @@ later('./new.tsx').then(page => { assert.equal(page.name, 'new'); console.log('o
 }
 
 test "a context with a bad expression names its line" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bp-app-")?
         defer { let _ = try std.r#test.TempDir.close(move dir) }
         let root = std.sys.Fs.resolve(dir.path())?
@@ -276,7 +276,7 @@ test "a context with a bad expression names its line" {
 
 @timeout(ms: 60000)
 test "Fast Refresh registers the components of the app and not those of packages" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bp-app-")?
         defer { let _ = try std.r#test.TempDir.close(move dir) }
         let root = std.sys.Fs.resolve(dir.path())?
@@ -336,4 +336,553 @@ test "the arguments of bundle" {
     let wrong: Vec<Vec<str>> = [["bundle"], ["bundle", "a", "b"], ["bundle", "a", "--out"], ["bundle", "a", "--nope", "1"],
         ["bundle", "a", "--platform", "web"], ["bundle", "a", "--jsx", "x"], ["bundle", "a", "--hermes"], ["bundle", "a", "--hermesc", "p"]]
     for args in wrong { assert (try parse_bundle_args(args)).is_err() }
+}
+
+/// An app of 15 modules: types, JSX, JSON, an image, a cycle, and a `require` that only the transform
+/// sees through.
+priv fn put_wide_app(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let index: str = "import data from './data.json';\nimport './style';\nrequire('./i.png');\n"
+    for i in 0..10 {
+        index.push("import { f$i } from './m$i';\nf$i(data);\n")
+        put(root, "m$i.tsx", "import { shared } from './shared';\nexport function f$i(x: number): any {\n  // number $i\n  return <a n={x}>{shared + $i}</a>;\n}\n")?
+    }
+    put(root, "index.ts", index)?
+    put(root, "shared.js", "export const shared = 'é' + __DEV__;\nrequire('./index');\n")?
+    put(root, "style.js", "module.exports = process.env.EXPO_PUBLIC_API;\n")?
+    put(root, "data.json", "{\n \"x\": 1\n}")?
+    put(root, "i.png", "not really")?
+}
+
+test "threads change neither the bundle nor its map" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put_wide_app(root)?
+        for dev in [true, false] {
+            let one = BuildOptions { dev, minify: !dev, fast_refresh: true, parallel: false, env_defines: [("EXPO_PUBLIC_API", "u")], ..options(root, "index.ts") }
+            let many = BuildOptions { parallel: true, ..one.clone() }
+            let serial = build_bundle(one)?
+            assert serial.module_count == 16
+            for _ in 0..5 {
+                let threaded = build_bundle(many)?
+                assert threaded.code == serial.code && threaded.source_map == serial.source_map && threaded.inverse_json == serial.inverse_json
+            }
+            // The same through an empty cache and a full one.
+            for _ in 0..2 {
+                let cached = build_bundle(BuildOptions { cache_dir: .Some("$root/cache"), ..many.clone() })?
+                assert cached.code == serial.code && cached.source_map == serial.source_map
+            }
+            // And after an edit, with what the last build left.
+            let kept = BuildState.new()
+            let _ = rebuild_bundle(many, mut kept)?
+            put(root, "m3.tsx", "export const f3 = (x: number) => x;\n")?
+            let edited = rebuild_bundle(many, mut kept)?
+            assert edited.code == build_bundle(one)?.code && edited.source_map == build_bundle(one)?.source_map
+            put_wide_app(root)?
+        }
+    }
+}
+
+test "of several broken modules the first one is reported, with and without threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        for i in 0..6 { put(root, "m$i.js", "$i;")? }
+        put(root, "index.js", "for (const x of [require('./m0'), require('./m1'), require('./m2'), require('./m3'), require('./m4'), require('./m5')]) x;")?
+        std.sys.Fs.write("$root/m4.js", [0xff])?
+        for parallel in [true, false] {
+            let opts = BuildOptions { parallel, ..options(root, "index.js") }
+            put(root, "m2.js", "2;")?
+            assert message_of(try build_bundle(opts)) == "Cannot read m4.js: it is not UTF-8"
+            put(root, "m2.js", "require('./gone');")?
+            assert message_of(try build_bundle(opts)) == "Cannot resolve './gone' from m2.js (ios)"
+        }
+    }
+}
+
+test "paths and baseUrl of tsconfig.json lead to modules, and an edit of them counts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put(root, "tsconfig.json", "{\n  // comment\n  \"compilerOptions\": { \"baseUrl\": \"src\", \"paths\": { \"@/*\": [\"*\"], \"theme\": [\"one\"] } },\n}")?
+        put(root, "index.ts", "import '@/lib/a';\nimport 'theme';\nimport 'lib/b';\n")?
+        for name in ["lib/a.ts", "lib/b.ts", "one.ts", "two.ts"] { put(root, "src/$name", "export {};")? }
+        let state = BuildState.new()
+        let opts = options(root, "index.ts")
+        let first = rebuild_bundle(opts, mut state)?
+        assert first.module_count == 4
+        for name in ["src/lib/a.ts", "src/one.ts", "src/lib/b.ts"] { assert module_named(first.modules, name).id != 999 }
+        put(root, "tsconfig.json", "{\"compilerOptions\":{\"baseUrl\":\"src\",\"paths\":{\"@/*\":[\"*\"],\"theme\":[\"two\"]}}}")?
+        let second = rebuild_bundle(opts, mut state)?
+        assert module_named(second.modules, "src/two.ts").id != 999 && module_named(second.modules, "src/one.ts").id == 999
+    }
+}
+
+test "minify and env_defines reach the code, the cache and the next build" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put(root, "index.js", "// a comment\nif (__DEV__) { print('dev only') }\nprint(process.env.EXPO_PUBLIC_API, process.env.SECRET);\n")?
+        let state = BuildState.new()
+        let opts = BuildOptions { dev: false, cache_dir: .Some("$root/cache"), ..options(root, "index.js") }
+        let plain = rebuild_bundle(opts, mut state)?.modules[0].code.clone()
+        assert plain.contains("// a comment") && plain.contains("process.env.EXPO_PUBLIC_API")
+        let small = rebuild_bundle(BuildOptions { minify: true, ..opts.clone() }, mut state)?.modules[0].code.clone()
+        assert !small.contains("comment") && !small.contains("dev only")
+        let defined = BuildOptions { env_defines: [("EXPO_PUBLIC_API", "one")], ..opts.clone() }
+        assert rebuild_bundle(defined, mut state)?.modules[0].code.contains("print(\"one\", process.env.SECRET)")
+        defined.env_defines = [("EXPO_PUBLIC_API", "two")]
+        assert rebuild_bundle(defined, mut state)?.modules[0].code.contains("print(\"two\", process.env.SECRET)")
+        assert rebuild_bundle(opts, mut state)?.modules[0].code == plain
+        assert std.sys.Fs.list("$root/cache")?.len() == 4
+    }
+}
+
+priv fn env_text(env: AppEnv) -> str { defines_text(env.env_defines) }
+
+test "a .env file has comments, quotes and export" {
+    let text = "\u{FEFF}# top\n\nA=1 # one\r\nexport B = 'two # 2' # c\nC=\"a\\nb\\\"c\\\\\"\nD=\"x\ny\"\nE=\nF=it's\nno entry\nbad name=1\nG=`t`\nH=\"open\nI=a=b"
+    assert defines_text(parse_env(text)) == "\"A\"=\"1\"\n\"B\"=\"two # 2\"\n\"C\"=\"a\\nb\\\"c\\\\\"\n\"D\"=\"x\\ny\"\n\"E\"=\"\"\n\"F\"=\"it's\"\n\"G\"=\"t\"\n\"H\"=\"\\\"open\"\n\"I\"=\"a=b\"\n"
+}
+
+test "only public variables leave the .env files, and the later file wins" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put(root, ".env", "SECRET=hunter2\nEXPO_PUBLIC_Z=z\nEXPO_PUBLIC_A=base\nEXPO_PUBLIC_B=base\nEXPO_PUBLIC_C=base\nEXPO_PUBLIC_D=base\nMY_EXPO_PUBLIC_X=hunter2\n")?
+        put(root, ".env.development", "EXPO_PUBLIC_A=mode\nEXPO_PUBLIC_B=mode\nEXPO_PUBLIC_C=mode\n")?
+        put(root, ".env.production", "EXPO_PUBLIC_A=prod\nAPI_SECRET=hunter2\n")?
+        put(root, ".env.local", "EXPO_PUBLIC_B=local\nEXPO_PUBLIC_C=local\n")?
+        put(root, ".env.development.local", "EXPO_PUBLIC_C=both\n")?
+        put(root, "index.js", "print(process.env.EXPO_PUBLIC_Z, process.env.SECRET, process.env.API_SECRET, process.env.MY_EXPO_PUBLIC_X);")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("EXPO_PUBLIC_D", "shell")
+            std.sys.Env.Test.set("SHELL_SECRET", "hunter2")
+            let env = load_env(root, "ios", true)
+            assert env_text(env) == "\"EXPO_OS\"=\"ios\"\n\"EXPO_PUBLIC_A\"=\"mode\"\n\"EXPO_PUBLIC_B\"=\"local\"\n\"EXPO_PUBLIC_C\"=\"both\"\n\"EXPO_PUBLIC_D\"=\"shell\"\n\"EXPO_PUBLIC_Z\"=\"z\"\n\"NODE_ENV\"=\"development\"\n"
+            assert env.watched == ["$root/.env", "$root/.env.development", "$root/.env.local", "$root/.env.development.local"]
+            let prod = load_env(root, "android", false)
+            assert env_text(prod).starts_with("\"EXPO_OS\"=\"android\"\n") && env_text(prod).ends_with("\"NODE_ENV\"=\"production\"\n")
+            assert env_text(prod).contains("\"EXPO_PUBLIC_A\"=\"prod\"") && !env_text(prod).contains("hunter2")
+            let built = build_bundle(BuildOptions { env_defines: env.env_defines, ..options(root, "index.js") })?
+            assert built.code.contains("print(\"z\", process.env.SECRET,") && !built.code.contains("hunter2") && !built.source_map.contains("hunter2")
+        }
+    }
+}
+
+test "the directory of the routes comes from Expo Router or the environment" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put(root, "app/index.js", "1;")?
+        let os = "\"EXPO_OS\"=\"ios\"\n"
+        let mode = "\"EXPO_ROUTER_IMPORT_MODE\"=\"sync\"\n"
+        let node = "\"NODE_ENV\"=\"development\"\n"
+        provide { std.sys.Env.Test } {
+            assert env_text(load_env(root, "ios", true)) == "$os$node"
+            put(root, "node_modules/expo-router/package.json", "{}")?
+            assert env_text(load_env(root, "ios", true)) == "$os\"EXPO_ROUTER_APP_ROOT\"=\"../../app\"\n$mode$node"
+            put(root, "src/app/index.js", "1;")?
+            assert env_text(load_env(root, "ios", true)) == "$os\"EXPO_ROUTER_APP_ROOT\"=\"../../src/app\"\n$mode$node"
+            std.sys.Env.Test.set("EXPO_ROUTER_APP_ROOT", "../../routes")
+            assert env_text(load_env(root, "ios", true)) == "$os\"EXPO_ROUTER_APP_ROOT\"=\"../../routes\"\n$mode$node"
+            // The environment decides these, and a `.env` file does not.
+            put(root, ".env", "NODE_ENV=file\nEXPO_ROUTER_IMPORT_MODE=file\nEXPO_OS=file\n")?
+            std.sys.Env.Test.set("EXPO_ROUTER_IMPORT_MODE", "lazy")
+            std.sys.Env.Test.set("NODE_ENV", "test")
+            let given = env_text(load_env(root, "ios", true))
+            assert given.contains("\"lazy\"") && given.contains("\"NODE_ENV\"=\"test\"") && given.starts_with(os) && !given.contains("file")
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "React Native sets itself up before the entry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put(root, "index.js", "log.push('entry');\nmodule.exports = require('./a');\n")?
+        put(root, "a.js", "log.push('a');")?
+        let opts = options(root, "index.js")
+        let without = build_bundle(opts)?
+        assert without.module_count == 2 && !without.code.contains("(function(global) {\n") && without.code.ends_with(");\n__r(0);\n")
+
+        put(root, "node_modules/react-native/package.json", "{\"name\":\"react-native\"}")?
+        // A React Native without the other parts.
+        assert build_bundle(opts)?.code == without.code
+        put(root, "node_modules/react-native/Libraries/Core/InitializeCore.js", "require('./setUp');\nlog.push('core');")?
+        put(root, "node_modules/react-native/Libraries/Core/setUp.js", "log.push('setUp');")?
+        put(root, "node_modules/@react-native/js-polyfills/console.js", "global.log = ['console'];")?
+        put(root, "node_modules/@react-native/js-polyfills/error-guard.js", "type Handler = (e: mixed) => void;\nlet handler: Handler = e => {};\nlog.push('guard');")?
+        let built = build_bundle(opts)?
+        let core = module_named(built.modules, "node_modules/react-native/Libraries/Core/InitializeCore.js").id
+        assert built.entry_id == 0 && core == 1 && built.module_count == 4
+        assert built.code.ends_with(");\n__r(1);\n__r(0);\n")
+        let console = built.code.find("global.log = ['console']")?
+        let guard = built.code.find("log.push('guard')")?
+        assert console < guard && guard < built.code.find("log.push('entry')")? && guard < built.code.find("log.push('core')")?
+        assert !built.code.contains("type Handler")
+        assert run_node(root, "${built.code}console.log(log.join());")? == "console,guard,setUp,core,entry,a\n"
+        // The polyfills move the modules, and the map with them.
+        let line: u64 = 0
+        let lines = built.code.split("\n")
+        for i in 0..lines.len() { if lines[i] == "log.push('core');" { line = i + 1 } }
+        let body = "{\"stack\":[{\"file\":\"/x\",\"lineNumber\":$line,\"column\":0}]}"
+        let answer = bp_sourcemap.symbolicate_json(body, built.source_map) ?? ""
+        assert answer.contains("InitializeCore.js\"") && answer.contains("\"lineNumber\":2")
+        assert build_bundle(BuildOptions { polyfills: false, ..opts.clone() })?.code == without.code
+    }
+}
+
+priv fn put_cycle(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put(root, "tsconfig.json", "{\"compilerOptions\":{\"paths\":{\"@/*\":[\"./src/*\"]}}}")?
+    put(root, "index.ts", "import '@/a';\nimport '@/far';\nimport './gone';\n")?
+    put(root, "src/a.ts", "import './b';")?
+    put(root, "src/b.ts", "import './c';")?
+    put(root, "src/c.ts", "import './a';\nimport 'pkg';\nimport './deep/leaf';\n")?
+    put(root, "src/far.ts", "import './b';")?
+    put(root, "src/deep/leaf.ts", "import './leaf';")?
+    put(root, "src/unused.ts", "1;")?
+    put(root, "node_modules/pkg/index.js", "1;")?
+}
+
+test "trace, cycles and impact read the resolved graph" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put_cycle(root)?
+        let opts = options(root, "index.ts")
+        let to_leaf = trace_report(opts, "src/deep/leaf.ts")?
+        assert to_leaf.found && to_leaf.problems == ["Cannot resolve './gone' from index.ts (ios)"]
+        assert to_leaf.path == ["index.ts", "src/a.ts", "src/b.ts", "src/c.ts", "src/deep/leaf.ts"]
+        assert to_leaf.text() == "index.ts\n  -> src/a.ts\n  -> src/b.ts\n  -> src/c.ts\n  -> src/deep/leaf.ts\n"
+        assert trace_report(opts, "leaf.ts")?.path == to_leaf.path
+        for name in ["pkg", "node_modules/pkg"] {
+            let path = trace_report(opts, name)?.path
+            assert path[path.len() - 1] == "node_modules/pkg/index.js"
+        }
+        assert trace_report(opts, "./index.ts")?.path == ["index.ts"]
+        let gone = try { cycles_report(options(root, "none.ts"))?.entry } catch { AppBuildError { message } => message }
+        assert gone == "Cannot read entry none.ts: it is not a file"
+        for name in ["src/unused.ts", "eaf.ts", "other", ""] { assert !trace_report(opts, name)?.found }
+
+        let cycles = cycles_report(opts)?
+        assert cycles.modules == 7 && cycles.cycles.len() == 2
+        let seen: Vec<str> = []
+        for cycle in cycles.cycles { seen.push(std.text.join(cycle.path, " ")) }
+        seen.sort()
+        assert seen == ["src/a.ts src/b.ts src/c.ts src/a.ts", "src/deep/leaf.ts src/deep/leaf.ts"]
+
+        assert cycles.text().starts_with("2 import cycles in 7 modules.\n") && cycles.text().contains("\nsrc/a.ts -> src/b.ts -> src/c.ts -> src/a.ts\n")
+        let ring = CycleReport { modules: [], path: ["m0", "m1", "m0"] }
+        for i in 0..12 { ring.modules.push("m$i") }
+        let large = CyclesReport { entry: "m0", modules: 12, cycles: [ring], problems: [] }
+        assert large.text().ends_with("\n    m9\n    and 2 more, all in --json\n")
+
+        let impact = impact_report(opts, ["src/c.ts", "$root/src/c.ts", "src/unused.ts"])?
+        assert impact.changed == ["src/c.ts"] && impact.unused == ["src/unused.ts"]
+        assert impact.affected == ["index.ts", "src/a.ts", "src/far.ts", "src/b.ts", "src/c.ts"]
+        assert impact_report(opts, ["index.ts"])?.affected == ["index.ts"]
+    }
+}
+
+test "doctor names what an app has and prints no value" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        let empty = doctor_report(root)
+        assert !empty.ok && empty.package.is_none() && empty.watcher && !empty.react_native && empty.tsconfig.is_none()
+        put(root, "package.json", "{\"name\":\"shop\",\"dependencies\":{\"expo\":\"1\",\"react-native\":\"1\"}}")?
+        put(root, "tsconfig.json", "{\"compilerOptions\":{\"paths\":{\"@/*\":[\"./src/*\"],\"b\":[\"./b\"]}}}")?
+        put(root, ".env", "SECRET_KEY=hunter2\nEXPO_PUBLIC_API=hunter2\n")?
+        put(root, ".env.production", "")?
+        let report = doctor_report(root)
+        assert report.ok && report.package == .Some("shop") && report.expo && report.react_native && !report.expo_router
+        assert report.tsconfig == .Some("tsconfig.json") && report.tsconfig_rules == 2 && report.hermesc.is_none()
+        assert report.env_files == [".env", ".env.production"] && report.env_names.contains("EXPO_PUBLIC_API")
+        for text in [report.text(), std.json.encode(report)] {
+            assert text.contains("EXPO_PUBLIC_API") && !text.contains("hunter2") && !text.contains("SECRET_KEY")
+        }
+    }
+}
+
+test "the arguments of the diagnostic commands" {
+    let a = parse_diag_args(["impact", "i.js", "a.js", "--json", "b.js", "--platform", "android", "--root", "r"])?
+    assert a.names == ["i.js", "a.js", "b.js"] && a.json && a.platform == "android" && a.root == "r"
+    assert parse_diag_args(["doctor", "app"])?.root == "app" && parse_diag_args(["doctor"])?.root == "."
+    let wrong: Vec<Vec<str>> = [["doctor", "a", "b"], ["doctor", "--root", "a"], ["trace", "a"], ["cycles"], ["cycles", "a", "b"], ["impact", "a"],
+        ["trace", "a", "b", "--platform", "web"], ["trace", "a", "b", "--root"], ["cycles", "a", "--nope"]]
+    for args in wrong { assert (try parse_diag_args(args)).is_err() }
+}
+
+test "the arguments of bundle for minify, polyfills and threads" {
+    let a = parse_bundle_args(["bundle", "i.js", "--prod"])?
+    assert a.minify.is_none() && a.polyfills && a.parallel
+    let b = parse_bundle_args(["bundle", "--no-minify", "i.js", "--no-polyfills", "--no-parallel"])?
+    assert b.minify == .Some(false) && !b.polyfills && !b.parallel
+    assert parse_bundle_args(["bundle", "i.js", "--minify"])?.minify == .Some(true)
+}
+
+/// Opens a connection to `server` and sends a `GET`.
+priv fn dial(server: bp_hmr.HmrServer, target: str, headers: str) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let port = server.bound_port()
+    let handle = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let raw = std.os.into_raw(move handle)
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let request = std.bytes.Bytes.new()
+    request.push_str("GET $target HTTP/1.1\r\nHost: localhost:$port\r\n$headers\r\n")
+    let sent: u64 = 0
+    while sent < request.len() { sent += std.sys.Net.send_from(fd, request, sent)? }
+    std.sys.Net.set_nonblocking(fd, true)?
+    raw
+}
+
+/// Runs the loop of `serve` until `want` has arrived, and answers with all that did.
+priv fn read_until(mut live: LiveRoutes, mut server: bp_hmr.HmrServer, raw: i32, want: str) -> str
+    needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let got = std.bytes.Bytes.new()
+    for _ in 0..500 {
+        let _ = server.step(2)?
+        live.build_pending(mut server)
+        let _ = try std.sys.Net.recv_upto(fd, mut got, 1_048_576)
+        if std.bytes.find(got, 0, got.len(), want) < got.len() { break }
+    }
+    std.text.from_utf8_lossy(got)
+}
+
+priv fn hang_up(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+@timeout(ms: 60000)
+test "serve builds a bundle for each platform that asks and updates all of them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put(root, "index.js", "require('./os'); print(process.env.EXPO_PUBLIC_API);")?
+        put(root, "os.ios.js", "print('on ios');")?
+        put(root, "os.android.js", "print('on android');")?
+        let server = bp_hmr.HmrServer.bind(bp_hmr.ServerConfig { port: 0, project_root: root.clone(), on_demand: true })?
+        defer bp_hmr.HmrServer.close(move server)
+        let live = LiveRoutes { base: BuildOptions { fast_refresh: true, ..options(root, "") }, routes: Map.new() }
+
+        // Both wait at the same time.
+        let ios = dial(server, "/index.bundle?platform=ios", "")?
+        let android = dial(server, "/index.bundle?platform=android", "")?
+        let end = "//# sourceMappingURL=/index.js.map"
+        let first = read_until(mut live, mut server, ios, end)?
+        let second = read_until(mut live, mut server, android, end)?
+        assert first.starts_with("HTTP/1.1 200 ") && first.contains("on ios") && !first.contains("on android")
+        assert second.starts_with("HTTP/1.1 200 ") && second.contains("on android") && !second.contains("on ios")
+        assert live.routes.len() == 2 && live.routes.contains("ios:index.js") && live.routes.contains("android:index.js")
+
+        let upgrade = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        let sockets: Vec<i32> = []
+        for platform in ["ios", "android"] {
+            let fd = dial(server, "/rattle-hot?entry=index.js&platform=$platform&revision=1", upgrade)?
+            assert read_until(mut live, mut server, fd, "\r\n\r\n")?.starts_with("HTTP/1.1 101 ")
+            sockets.push(fd)
+        }
+        // An edit of a `.env` file is one of the code.
+        put(root, ".env", "EXPO_PUBLIC_API=fresh\nSECRET=hunter2\n")?
+        live.refresh_all(mut server)
+        for fd in sockets {
+            let update = read_until(mut live, mut server, fd, "fresh")?
+            assert update.contains("fresh") && !update.contains("hunter2")
+        }
+        put(root, "os.android.js", "print('new android');")?
+        live.refresh_all(mut server)
+        assert read_until(mut live, mut server, sockets[1], "new android")?.contains("new android")
+        for fd in [ios, android, sockets[0], sockets[1]] { hang_up(fd) }
+
+        // A build that fails answers too, and mends itself after an edit.
+        let broken = dial(server, "/late.bundle?platform=ios", "")?
+        let answer = read_until(mut live, mut server, broken, "late.js")?
+        assert answer.starts_with("HTTP/1.1 500 ") && answer.contains("Cannot read late.js")
+        put(root, "late.js", "print('late');")?
+        live.refresh_all(mut server)
+        let mended = dial(server, "/late.bundle?platform=ios", "")?
+        assert read_until(mut live, mut server, mended, "//# sourceMappingURL=/late.js.map")?.starts_with("HTTP/1.1 200 ")
+        hang_up(broken)
+        hang_up(mended)
+
+        // The server refuses such a path itself, so this asks for it directly.
+        let before = live.routes.len()
+        live.build(mut server, "ios", "../outside.js")
+        assert live.routes.len() == before && server.take_pending_builds().is_empty()
+    }
+}
+
+test "a lone carriage return in a .env file ends a line, so no secret joins a public value" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put(root, "index.js", "print(process.env.EXPO_PUBLIC_A, process.env.DB_PASSWORD);")?
+        for text in ["EXPO_PUBLIC_A=ok\rDB_PASSWORD=hunter2\r", "# top\rEXPO_PUBLIC_A=ok\r\nDB_PASSWORD=hunter2\r\n"] {
+            put(root, ".env", text)?
+            provide { std.sys.Env.Test } {
+                let env = load_env(root, "ios", true)
+                assert !env_text(env).contains("hunter2") && !env_text(env).contains("DB_PASSWORD")
+                let built = build_bundle(BuildOptions { env_defines: env.env_defines, ..options(root, "index.js") })?
+                assert built.code.contains("print(\"ok\", process.env.DB_PASSWORD)")
+                assert !built.code.contains("hunter2") && !built.source_map.contains("hunter2")
+            }
+        }
+        assert defines_text(parse_env("A=\"x\r\ny\"\r\nB='1\r2'\rC=3")) == "\"A\"=\"x\\ny\"\n\"B\"=\"1\\n2\"\n\"C\"=\"3\"\n"
+    }
+}
+
+test "only the arguments of require.context get their variables early" {
+    let defines: Vec<(str, str)> = [("A", "./a\"b"), ("M", "sync")]
+    let folded: Vec<(str, str)> = [
+        ("require.context(process.env.A, true, /\\.js$/, process.env.M)", "require.context(\"./a\\\"b\", true, /\\.js$/, \"sync\")"),
+        ("require.context(process.env['A'], (process.env[\"M\"]))", "require.context(\"./a\\\"b\", (\"sync\"))"),
+        ("require . context(/* ' */ process\n .env // `\n .A)", "require . context(/* ' */ \"./a\\\"b\"\n\n)"),
+        ("x = `'$${require.context(process.env.M)}'`; y", "x = `'$${require.context(\"sync\")}'`; y"),
+        ("a = /[`/]/; if (b) /`/.test(c); d / 2; require.context(process.env.M)", "a = /[`/]/; if (b) /`/.test(c); d / 2; require.context(\"sync\")"),
+        ("<a b='`'>{c}</a>; require.context(process.env.M)", "<a b='`'>{c}</a>; require.context(\"sync\")"),
+    ]
+    for case in folded {
+        let (source, want) = case
+        assert fold_context_env(source, defines) == want
+    }
+    for source in ["process.env.A = 1; require.context('./b'); require(process.env.M)", "require.context('process.env.A', /process.env.A/, `process.env.A`)",
+        "// require.context(process.env.A)", "'require.context(process.env.A)'", "a.require.context(process.env.A)", "require.context(a.process.env.A, process.env.AB, process.env.B, process.env[A])",
+        "require.context(", "require.context(process", "require.context(process.env[\"A", ")]}`$${"] {
+        assert fold_context_env(source, defines) == source
+    }
+}
+
+@timeout(ms: 60000)
+test "Expo Router finds the routes of the app through its variables" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put(root, "node_modules/expo-router/package.json", "{\"name\":\"expo-router\"}")?
+        put(root, "index.js", "globalThis.routes = require('expo-router/_ctx').ctx;\n")?
+        put(root, "src/app/home.js", "exports.name = 'home';")?
+        let forms = ["process.env.EXPO_ROUTER_APP_ROOT, true, /\\.js$/, process.env.EXPO_ROUTER_IMPORT_MODE",
+            "\n  process.env['EXPO_ROUTER_APP_ROOT'],\n  true,\n  /\\.js$/,\n  process.env[\"EXPO_ROUTER_IMPORT_MODE\"]\n"]
+        for args in forms {
+            put(root, "node_modules/expo-router/_ctx.js", "export const ctx = require.context($args);\n")?
+            for dev in [true, false] {
+                provide { std.sys.Env.Test } {
+                    let opts = BuildOptions { dev, minify: !dev, env_defines: load_env(root, "ios", dev).env_defines, ..options(root, "index.js") }
+                    let built = build_bundle(opts)?
+                    assert module_named(built.modules, "src/app/home.js").id != 999
+                    assert !module_named(built.modules, "node_modules/expo-router/_ctx.js").code.contains("require.context(")
+                    assert run_node(root, "${built.code}\nconsole.log(routes.keys().join(), routes('./home.js').name);")? == "./home.js home\n"
+                    assert trace_report(opts, "src/app/home.js")?.path[1] == "node_modules/expo-router/_ctx.js"
+                }
+            }
+        }
+        // The line is that of the source, also after text that is not ASCII and a variable that is longer than its value.
+        put(root, "bad.js", "'ééé😀';\nrequire.context(process.env.A, true, /a/);\nrequire.context(process.env.A, true, new RegExp('('));\n")?
+        let message = message_of(try build_bundle(BuildOptions { env_defines: [("A", ".")], ..options(root, "bad.js") }))
+        assert message.starts_with("bad.js:3: /(/: ")
+    }
+}
+
+@timeout(ms: 60000)
+test "a production bundle leaves out what only dead branches import" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put(root, "index.js", "if (__DEV__) { require('./tools'); }\nif (process.env.NODE_ENV === \"production\") { module.exports = require(\"./prod\"); } else { module.exports = require(\"./devonly\"); }\nconsole.log(module.exports.name, require('./last').name, process.env.EXPO_OS);\n")?
+        put(root, "tools.js", "require('./deep'); exports.name = 'tools';")?
+        put(root, "deep.js", "exports.name = 'deep';")?
+        put(root, "devonly.js", "exports.name = 'devonly';")?
+        put(root, "prod.js", "exports.name = 'prod'; exports.image = require('./i.png');")?
+        put(root, "last.js", "exports.name = 'last';")?
+        put(root, "i.png", "not really")?
+        let opts = BuildOptions { dev: false, minify: true, cache_dir: .Some("$root/cache"), ..options(root, "index.js") }
+        // The second round reads the cache.
+        for _ in 0..2 {
+            let built = build_bundle(opts)?
+            for name in ["tools.js", "deep.js", "devonly.js"] {
+                assert module_named(built.modules, name).id == 999 && !built.code.contains("'${name.replace(".js", "")}'") && !built.source_map.contains(name)
+            }
+            for name in ["prod.js", "last.js", "i.png", "bloodpack:asset-registry"] { assert module_named(built.modules, name).id != 999 }
+            assert run_node(root, built.code)? == "prod last ios\n"
+        }
+        let dev = build_bundle(BuildOptions { dev: true, minify: false, platform: "android", ..opts.clone() })?
+        for name in ["tools.js", "deep.js", "devonly.js", "prod.js"] { assert module_named(dev.modules, name).id != 999 }
+        assert run_node(root, dev.code)? == "devonly last android\n"
+        // What the caller sets stays.
+        let odd = build_bundle(BuildOptions { env_defines: [("NODE_ENV", "test")], ..opts.clone() })?
+        assert module_named(odd.modules, "devonly.js").id != 999 && module_named(odd.modules, "prod.js").id == 999
+    }
+}
+
+@timeout(ms: 60000)
+test "serve keeps no app for an entry that is missing, no file or outside, and has a limit" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let top = std.sys.Fs.resolve(dir.path())?
+        let root = "$top/app"
+        put(top, "secret.js", "print('hunter2');")?
+        put(root, "index.js", "print('fine');")?
+        put(root, "folder.js/a.js", "1;")?
+        std.sys.Fs.symlink("$top/secret.js", "$root/link.js")?
+        std.sys.Fs.symlink(top, "$root/up")?
+        std.sys.Fs.symlink("index.js", "$root/inner.js")?
+        let server = bp_hmr.HmrServer.bind(bp_hmr.ServerConfig { port: 0, project_root: root.clone(), on_demand: true })?
+        defer bp_hmr.HmrServer.close(move server)
+        let live = LiveRoutes { base: options(root, ""), routes: Map.new() }
+        let refused: Vec<(str, str)> = [("link", "outside of the project"), ("up/secret", "outside of the project"), ("folder", "it is not a file"), ("gone", "Cannot read gone.js")]
+        for case in refused {
+            let (name, why) = case
+            let fd = dial(server, "/$name.bundle?platform=ios", "")?
+            let answer = read_until(mut live, mut server, fd, why)?
+            assert answer.starts_with("HTTP/1.1 500 ") && answer.contains(why) && !answer.contains("hunter2")
+            hang_up(fd)
+        }
+        assert live.routes.is_empty() && server.take_pending_builds().is_empty()
+
+        for i in 0..100 { live.build(mut server, "ios", "gone$i.js") }
+        assert live.routes.is_empty() && live.refused.len() == MAX_SERVE_ROUTES
+
+        // A link to a file of the project is fine, until it leads out.
+        live.build(mut server, "ios", "inner.js")
+        assert live.routes.len() == 1
+        std.sys.Fs.remove("$root/inner.js")?
+        std.sys.Fs.symlink("$top/secret.js", "$root/inner.js")?
+        live.refresh_all(mut server)
+        assert live.refused.is_empty()
+        let fd = dial(server, "/inner.bundle?platform=ios", "")?
+        let answer = read_until(mut live, mut server, fd, "outside of the project")?
+        assert answer.starts_with("HTTP/1.1 500 ") && !answer.contains("hunter2")
+        hang_up(fd)
+
+        for i in 0..MAX_SERVE_ROUTES + 3 {
+            put(root, "e$i.js", "$i;")?
+            live.build(mut server, "ios", "e$i.js")
+        }
+        assert live.routes.len() == MAX_SERVE_ROUTES && live.refused.len() == 4
+        let late = dial(server, "/index.bundle?platform=ios", "")?
+        assert read_until(mut live, mut server, late, "are open already")?.starts_with("HTTP/1.1 500 ")
+        hang_up(late)
+        assert live.routes.len() == MAX_SERVE_ROUTES && !live.routes.contains("ios:index.js")
+
+        for platform in ["web", "", "ios:x"] { assert run_serve(["serve", "--platform", platform.clone()], root) == 2 }
+    }
 }

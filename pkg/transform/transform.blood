@@ -5,6 +5,8 @@ pub enum JsxRuntime { Classic, Automatic }
 pub struct TransformOptions {
     pub filename: str
     pub platform: str = "ios"
+    pub minify: bool = false
+    pub env_defines: Vec<(str, str)> = []
     pub dev: bool = true
     pub fast_refresh: bool = false
     pub jsx: JsxRuntime = .Classic
@@ -48,7 +50,9 @@ pub fn transform(source: str, options: TransformOptions) -> TransformOutput fail
         }
         let lines = Vec.new<i64>()
         for k in 0..line_count(s) { lines.push(k.to_i64()) }
-        return TransformOutput {code:"module.exports = $s;", is_esm:false,uses_jsx:false,orig_lines:lines,synthetic_deps:[]}
+        let json = ResultCode {text:"module.exports = $s;",esm:false,lines}
+        if options.minify { json = compact(json,true) }
+        return TransformOutput {code:json.text, is_esm:false,uses_jsx:false,orig_lines:json.lines,synthetic_deps:[]}
     }
     let jsx = jsx_file(options.filename)
     let reset = false
@@ -63,6 +67,7 @@ pub fn transform(source: str, options: TransformOptions) -> TransformOutput fail
     let plain = strip(js,lex(js,false),0)?
     if options.dev && options.fast_refresh { plain = refresh(plain,lex(plain,false),reset) }
     let code = lower(plain,lex(plain,false),options,uses)?
+    if options.minify { code = compact(code,false) }
     let deps = Vec.new<str>()
     if uses && options.jsx == .Automatic { deps.push(runtime_name(options)) }
     TransformOutput {code:code.text,is_esm:code.esm,uses_jsx:uses,orig_lines:code.lines,synthetic_deps:deps}

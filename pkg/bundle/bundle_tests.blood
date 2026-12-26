@@ -500,6 +500,24 @@ test "IDs that JavaScript would round are refused" {
     assert entry == "entry ID 9007199254740992 $said"
 }
 
+test "setup modules run in their order, right before the entry" {
+    let modules: Vec<BundleModule> = [module_of(0, "index.js", "", []), module_of(7, "a.js", "", []), module_of(3, "b.js", "", [])]
+    let plain = assemble_bundle(modules, 0, BundleOptions {})?
+    let opts = BundleOptions { source_map_url: .Some("m"), run_before_entry: [7, 3] }
+    let out = assemble_bundle(modules, 0, opts)?
+    assert out.code.ends_with(");\n__r(7);\n__r(3);\n__r(0);\n//# sourceMappingURL=m\n")
+    // Everything above stays where it was, and so does the map.
+    assert out.prelude_lines == plain.prelude_lines && out.inverse_json == plain.inverse_json
+    assert out.code.starts_with(plain.code[..plain.code.len() - "__r(0);\n".len()])
+}
+
+test "a setup module with an ID that JavaScript would round is refused" {
+    let max = 9007199254740991u64
+    assert assemble_bundle([], 0, BundleOptions { run_before_entry: [max] })?.code.ends_with("__r(9007199254740991);\n__r(0);\n")
+    let refused = try { assemble_bundle([], 0, BundleOptions { run_before_entry: [1, max + 1] })?.code } catch { BundleError { message } => message }
+    assert refused == "setup module ID 9007199254740992 is above 9007199254740991, the largest integer that JavaScript keeps exact"
+}
+
 // ---------------------------------------------------------------------------------------------
 // Live bundles
 

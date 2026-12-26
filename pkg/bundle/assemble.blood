@@ -26,10 +26,12 @@ pub struct ModuleSpan {
 }
 
 /// `polyfills` are the sources of scripts that run before any module, each in a scope of its own.
+/// The modules in `run_before_entry` run in that order, right before the entry.
 pub struct BundleOptions {
     pub dev: bool = true
     pub source_map_url: Option<str> = .None
     pub polyfills: Vec<str> = []
+    pub run_before_entry: Vec<u64> = []
 }
 
 /// `prelude_lines` is how many lines stand before the first module. `inverse_json` maps the ID of
@@ -171,13 +173,15 @@ priv fn inverse_of(modules: Vec<BundleModule>, at: Map<u64, u64>, order: [u64]) 
     out
 }
 
-/// The bundle that runs `entry_id`: the prelude, the polyfills, the modules and `__r(..)`.
+/// The bundle that runs `entry_id`: the prelude, the polyfills, the modules, and `__r(..)` for the
+/// setup modules and the entry.
 ///
 /// It only fails for an ID that JavaScript cannot hold. For a broken graph the bundle itself throws:
 /// `Duplicate module N` when an ID repeats, and `Unknown module N` when the entry is missing or a
 /// missing dependency is required.
 pub fn assemble_bundle(modules: Vec<BundleModule>, entry_id: u64, opts: BundleOptions) -> AssembledBundle fails { BundleError } {
     check_id(entry_id, "entry ID")?
+    for id in opts.run_before_entry { check_id(id, "setup module ID")? }
     let code = metro_prelude(opts.dev)
     for source in opts.polyfills {
         code.push("(function(global) {\n")
@@ -197,6 +201,7 @@ pub fn assemble_bundle(modules: Vec<BundleModule>, entry_id: u64, opts: BundleOp
         code.push(wrapped)
         code.push("\n")
     }
+    for id in opts.run_before_entry { code.push("__r($id);\n") }
     code.push("__r($entry_id);\n")
     if opts.source_map_url is .Some(url) { code.push("//# sourceMappingURL=$url\n") }
     AssembledBundle { code, prelude_lines, spans, inverse_json: inverse_of(modules, at, order) }

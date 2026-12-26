@@ -324,3 +324,132 @@ test "regex literals end expressions before type assertions" {
         assert s.contains("/a/") && !s.contains("RegExp")
     }
 }
+
+priv fn production(s:str) -> str {
+    let r = run_case(s,TransformOptions {filename:"x.js",dev:false,minify:true,env_defines:[("NODE_ENV","production")]})
+    assert r.orig_lines.len() == line_count(r.code)
+    assert !r.code.is_empty()
+    r.code
+}
+test "production strips comments without changing literals or ASI" {
+    let s = production("/* gone */ const a = 1\nconst b = 2 // gone\nfunction f(){return\nx}\na\n[0]; a + +b; a - -b;")
+    assert !s.contains("gone") && s.contains("const a=1\nconst b=2")
+    assert s.contains("return\nx") && s.contains("a\n[0]") && s.contains("a+ +b") && s.contains("a- -b")
+    let r = production(r#"const url = "http://x"; const re = /[/*]/g; const t = `/*keep*/ ${url} //keep`;"#)
+    assert r.contains("http://x") && r.contains("/[/*]/g") && r.contains(r#"`/*keep*/ ${url} //keep`"#)
+}
+test "production selects scoped blocks and nested chains" {
+    let s = production("if (__DEV__) {require('dead')} if (Platform.OS === 'android') {dead()} else if (ok) {keep()} else {if (!false) {const x = 1;} else {dead()}}")
+    assert !s.contains("dead") && s.contains("if(ok){keep()}") && s.contains("{const x=1;}")
+    let r = production("if (process.env.NODE_ENV === 'production') {run()} else if (x) {dead()} else {dead()} if (!true) {dead()} if ('ios' === 'android') {dead()}")
+    assert r == "{run()}"
+}
+test "production selects nested conditional expressions" {
+    let s = production("const x = true ? a + b : dead(); const y = false ? dead() : true ? 1 : 2; const z = 'production' !== 'production' ? dead() : 3;")
+    assert !s.contains("dead") && s.contains("x=(a+b)") && s.contains("y=((1))") && s.contains("z=(3)")
+    assert production("const x = a + 'ios' === 'ios' ? 1 : 2;").contains("?")
+}
+test "production minifies json outside strings" {
+    let r = run_case("{\n  \"a\" : [ 1, \"a  b\" ]\n}",TransformOptions {filename:"x.json",minify:true})
+    assert r.code == "module.exports={\"a\":[1,\"a  b\"]};" && r.orig_lines.len() == 1
+}
+test "env defines are quoted and respect bindings and writes" {
+    let o = TransformOptions {filename:"x.js",env_defines:[("EXPO_PUBLIC_API","https://a/\"b"),("EXPO_ROUTER_APP_ROOT","./app")]}
+    let s = run_case("typeof process.env.EXPO_PUBLIC_API; a + process.env.EXPO_ROUTER_APP_ROOT === 'foo';",o).code
+    assert s == "typeof \"https://a/\\\"b\"; a + \"./app\" === 'foo';"
+    let keep = "function f(process){return process.env.EXPO_PUBLIC_API} obj.process.env.EXPO_PUBLIC_API; delete process.env.EXPO_PUBLIC_API; process.env.EXPO_PUBLIC_API += 1; process.env.EXPO_PUBLIC_API = 2; ++process.env.EXPO_PUBLIC_API;"
+    assert run_case(keep,o).code == keep
+}
+test "Flow exported components hooks and casts" {
+    let s = production("export default component Foo(a: string, b?: number, ...rest: Props) {return (a.trim(): string)} export hook useFoo(x: ?string = null): ?React.Node {return (x: Type)} component Empty() {}")
+    assert s.contains("function Foo({a,b,...rest})") && s.contains("function Empty()")
+    assert s.contains("function useFoo(x=null)") && s.contains("return(a.trim())") && s.contains("return(x)")
+    assert s.contains("'default'") && s.contains("'useFoo'")
+}
+test "Flow declarations enums variance and nullable types" {
+    let s = production("declare export default Foo; declare export function bar(): void; declare export class Baz {} declare module 'm' {} import typeof X from 'm'; export opaque type Id = string; type Props = {| +a: number, -b: ?string |}; interface I {} type More = { x: T, ... }; enum Status of string { Active = 'a', Idle = 'b' } class C { +x: number = 1; static y: ?string; } function f(a?: ?string = null): ?(A | B) {return a}")
+    assert !s.contains("declare") && !s.contains("Props") && !s.contains("opaque") && !s.contains("typeof")
+    assert s.contains("Status[\"Active\"]") && s.contains("class C{x=1;static y;}") && s.contains("function f(a=null)")
+}
+test "production preserves regex and comparison boundaries" {
+    let s = production(r#"const x = a / /[/*]/.test(b); const y = a <= true ? 1 : 2; const z = (a ? b : c);"#)
+    assert s.contains("/ /[/*]/") && s.contains("a<=true?1:2") && s.contains("(a?b:c)")
+}
+test "Flow component aliases and renders" {
+    let s = production("export component Foo(title as label: string, size?: number = 2) renders React.Node {return [label,size]}")
+    assert s.contains("function Foo({title:label,size=2}){return[label,size]}")
+}
+test "production preserves ASI on either side of dead code" {
+    let s = production("const a = true ? 1 : dead()\nconst b = 2\nif (false) { dead() }\n(fn)(); if (false) { dead() } else if (b) keep();")
+    assert !s.contains("dead") && s.contains("a=(1)\nconst b=2;") && s.contains("if(b)keep()")
+}
+test "ternary arms survive Flow casts and JSX" {
+    for s in ["f(c ? () => 1 : other)", "set(v ? prev => prev + 1 : null)", "f(c ? .5 : 1)", "function g(a = c ? () => 1 : 2) {}"] {
+        assert js(s) == s
+    }
+    assert js("x = <View>{c ? () => 1 : null}</View>").contains("1 : null")
+}
+test "computed keys and typed patterns" {
+    let s = "var o = { a: 1, [k]: 2 }; var { a, [k]: w } = obj"
+    assert js(s) == s
+    assert production("function f(a, [b]: T) {}").contains("f(a,[b])")
+}
+test "shifts are not JSX" {
+    let s = "console.log(1 << 3); x <<= 1; a >> 1; a >>> 1; a >>= 1; a >>>= 1; a < b && c > d"
+    for file in ["x.js","x.jsx","x.mjs","x.tsx"] {
+        assert run_case(s,TransformOptions {filename:file.clone()}).code == s
+    }
+}
+test "class initializer signs survive variance stripping" {
+    for s in ["class C {\n a = c ? d\n - b : e\n}", "class C {\n a = c ?\n +b : d\n}"] { assert js(s) == s }
+}
+test "component aliases accept binding patterns" {
+    assert production("component Foo(style as {a, b}: S) {}").contains("Foo({style:{a,b}})")
+    assert production("component Foo(items as [first]: T) {}").contains("Foo({items:[first]})")
+}
+test "dead branches preserve hoisting and decimal arms" {
+    assert production("function f() { if (false) { var cache = {}; } return cache; }").contains("var cache")
+    assert production("if (true) {} else { function f() {} }").contains("function f")
+    assert production("var y = false ? cond ? .5 : 1 : 2") == "var y=(2)"
+    assert production("var y = true ? cond ? .5 : 1 : 2").contains("cond? .5:1")
+}
+test "ASI regex HTML comments and contextual Flow names" {
+    for arm in ["(a)()", "[a]", "+a", "-a", "/a/.test(s)", "`a`"] {
+        assert production("var q = foo\nif (false) {} else $arm").contains("foo;")
+    }
+    assert production("var x\n/a  b/.test(s)").contains("/a  b/")
+    assert production("a <! --b").contains("! --b")
+    for s in ["var y = hook\nrun()", "var y = component\nrun()"] { assert js(s) == s }
+}
+test "env defaults and default enum exports" {
+    let o = TransformOptions {filename:"x.js",env_defines:[("X","ok")]}
+    assert run_case("const { url = process.env.X } = cfg",o).code.contains("\"ok\"")
+    let s = js("export default enum E { A = 1 }")
+    assert s.contains("var E;") && s.contains("exports.default = E;")
+}
+
+test "Flow nullable method returns and class fields after generic defaults" {
+    let s = production("class C<T = any> extends Base<T> { #store: ?T; [KEY]: boolean = false; get value(): ?T {return this.#store} set value(v: T): void {this.#store=v} read<U>(v: U,): ?U {return v} }")
+    assert s.contains("#store;") && s.contains("[KEY]") && s.contains("=false") && !s.contains(":") && !s.contains("<")
+}
+test "Flow component and inline interface function signatures" {
+    let s = production("declare function cast<T extends interface {}>(x: T): T; const C: component<out T>(ref?: Ref<T>, ...props: Props) = make(); function f(factory: void => interface {}, x: interface {}): unknown => string {return String}")
+    assert s.contains("C=make()") && s.contains("f(factory,x)") && !s.contains("interface") && !s.contains("=>")
+}
+test "Flow multiline arrow returns retain line count and arrow grammar" {
+    let r = run_case("const f = (x: T): ReadonlyArray<{\n value: T,\n}> => [x];\nconst g = (): ?(A | B) => null;",TransformOptions {filename:"x.js"})
+    assert r.orig_lines.len() == 4 && r.code.split("\n").len() == 4
+    assert r.code.contains(")=>") && !r.code.contains(":") && r.code.contains("null")
+}
+test "Flow match lowers literal alternatives and statement blocks" {
+    let s = production("function f(){return match (read()) { | 'a' | 'b' => true, _ => false, };} match (mode) { Mode.On => {start()} Mode.Off => {stop()} }")
+    assert s.contains("switch(read())") && s.contains("case'a':case'b':") && s.contains("default:") && s.contains("case Mode.On:") && s.contains("break;")
+}
+test "Flow predicates and property casts preserve conditional expressions" {
+    let s = js("function check(x: unknown): implies x is T {return !!x} const y = obj.default as T; const f = enabled ? (): void => {} : other;")
+    assert !s.contains("implies") && !s.contains("as T") && !s.contains("void") && s.contains(": other")
+}
+test "conditional arrows with parenthesized bodies remain expressions" {
+    let s = "const getter = ok ? () => (obj.default) :\n () => (obj);"
+    assert js(s) == s
+}
