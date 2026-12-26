@@ -453,3 +453,31 @@ test "conditional arrows with parenthesized bodies remain expressions" {
     let s = "const getter = ok ? () => (obj.default) :\n () => (obj);"
     assert js(s) == s
 }
+
+test "production short circuits only known pure left operands" {
+    assert production("if (false && sideEffect()) { dead() } keep()") == "keep()"
+    assert production("if (true || sideEffect()) { keep() } else { dead() }") == "{keep()}"
+    assert production("if (sideEffect() && false) { x() }") == "if(sideEffect()&&false){x()}"
+    assert production("if (sideEffect() || true) { x() }") == "if(sideEffect()||true){x()}"
+    assert production("if (__DEV__ && enableDeveloperTools) { require('devtools') } keep()") == "keep()"
+    assert production("if (true && false) { dead() } if (false || true) { keep() }") == "{keep()}"
+}
+test "production respects logical precedence and negation" {
+    for condition in ["false && a || true","true || a && b","!(false && x)","!!true || x"] {
+        assert production("if ($condition) { keep() } else { dead() }") == "{keep()}"
+    }
+    for condition in ["false && (a || b)","!(true || x)","false && f([a || b], {x:1})"] {
+        assert production("if ($condition) { dead() } keep()") == "keep()"
+    }
+    for condition in ["false && a, effect()","true || a ? effect() : b","!!false || effect()","false || effect() && false"] {
+        assert production("if ($condition) { x() }").contains("effect()")
+    }
+}
+test "strict block functions and var hoisting in dead branches" {
+    assert !production("'use strict'; if (false) { function f() {} }").contains("function f")
+    assert !production("'use client'; \"use strict\"\nif (false) { function f() {} }").contains("function f")
+    assert !production("export const x = 1; if (false) { function f() {} }").contains("function f")
+    assert production("if (false) { function f() {} }").contains("function f")
+    assert production("if (false && x) { var v = 1; }").contains("var v")
+    assert production("'use strict'; if (true) {} else { var v = 1; }").contains("var v")
+}

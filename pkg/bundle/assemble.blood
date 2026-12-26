@@ -27,24 +27,29 @@ pub struct ModuleSpan {
 
 /// `polyfills` are the sources of scripts that run before any module, each in a scope of its own.
 /// The modules in `run_before_entry` run in that order, right before the entry.
+///
+/// A caller that needs no source map sets `need_spans` to false, and one that needs no `__accept`
+/// sets `need_inverse` to false. The code of the bundle is the same either way.
 pub struct BundleOptions {
     pub dev: bool = true
     pub source_map_url: Option<str> = .None
     pub polyfills: Vec<str> = []
     pub run_before_entry: Vec<u64> = []
+    pub need_spans: bool = true
+    pub need_inverse: bool = true
 }
 
 /// `prelude_lines` is how many lines stand before the first module. `inverse_json` maps the ID of
 /// each module to those of its importers, for `__accept`.
+///
+/// Without `need_spans`, `spans` is empty and `prelude_lines` is zero. Without `need_inverse`,
+/// `inverse_json` is empty.
 pub struct AssembledBundle {
     pub code: str
     pub prelude_lines: u64
     pub spans: Vec<ModuleSpan>
     pub inverse_json: str
 }
-
-@derive(std.Json)
-priv struct GraphReport { order: Vec<u64> }
 
 /// `text` as a JSON string, with its quotes.
 priv fn quoted(text: str) -> str {
@@ -53,13 +58,31 @@ priv fn quoted(text: str) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-priv fn push_id_list(mut out: str, ids: [u64]) {
-    out.push("[")
+priv fn push_id_list(mut out: std.text.Builder, ids: [u64]) {
+    out.push_byte('[')
     for i in 0..ids.len() {
-        if i > 0 { out.push(",") }
+        if i > 0 { out.push_byte(',') }
         out.push_u64(ids[i])
     }
-    out.push("]")
+    out.push_byte(']')
+}
+
+/// How many bytes `n` takes in decimal.
+priv fn digits(n: u64) -> u64 {
+    let count: u64 = 1
+    let rest = n / 10
+    while rest > 0 {
+        count += 1
+        rest /= 10
+    }
+    count
+}
+
+/// How many bytes `push_id_list` writes.
+priv fn id_list_len(ids: [u64]) -> u64 {
+    let len: u64 = if ids.is_empty() { 2 } else { ids.len() + 1 }
+    for i in 0..ids.len() { len += digits(ids[i]) }
+    len
 }
 
 /// How many line terminators of JavaScript `text` has. Engines and Metro count a lone `\r`, U+2028
@@ -86,24 +109,50 @@ priv fn check_id(id: u64, what: str) fails { BundleError } {
     }
 }
 
+const WRAPPER_HEAD: str = "__d(function(global, _$$$$_REQUIRE, _$$$$_IMPORT_DEFAULT, _$$$$_IMPORT_ALL, module, exports, _dependencyMap) {\n"
+
+priv fn check_module(m: BundleModule) fails { BundleError } {
+    check_id(m.id, "${m.rel_path}: module ID")?
+    for dep in m.dep_ids { check_id(dep, "${m.rel_path}: dependency ID")? }
+}
+
+/// The path as the wrapper holds it. As in Metro, only a development bundle has it, so this is empty
+/// for the other kind.
+priv fn path_literal(m: BundleModule, dev: bool) -> str {
+    if dev { quoted(m.rel_path) } else { "" }
+}
+
+/// How many bytes `wrap_module_into` writes.
+priv fn wrapped_len(m: BundleModule, path: str) -> u64 {
+    let len = WRAPPER_HEAD.len() + m.code.len() + "\n}, ".len() + digits(m.id) + ", ".len()
+        + id_list_len(m.dep_ids) + ");".len()
+    if !path.is_empty() { len += ", ".len() + path.len() }
+    len
+}
+
+priv fn wrap_module_into(mut out: std.text.Builder, m: BundleModule, path: str) {
+    out.push_str(WRAPPER_HEAD)
+    out.push_str(m.code)
+    out.push_str("\n}, ")
+    out.push_u64(m.id)
+    out.push_str(", ")
+    push_id_list(mut out, m.dep_ids)
+    if !path.is_empty() {
+        out.push_str(", ")
+        out.push_str(path)
+    }
+    out.push_str(");")
+}
+
 /// `m` as a `__d(..)` statement without a final newline. The code starts on the second line and keeps
 /// its columns. As in Metro, only a development bundle has the path. Fails when JavaScript
 /// cannot hold the ID of the module or of a dependency.
 pub fn wrap_module(m: BundleModule, dev: bool) -> str fails { BundleError } {
-    check_id(m.id, "${m.rel_path}: module ID")?
-    for dep in m.dep_ids { check_id(dep, "${m.rel_path}: dependency ID")? }
-    let out: str = "__d(function(global, _$$$$_REQUIRE, _$$$$_IMPORT_DEFAULT, _$$$$_IMPORT_ALL, module, exports, _dependencyMap) {\n"
-    out.push(m.code)
-    out.push("\n}, ")
-    out.push_u64(m.id)
-    out.push(", ")
-    push_id_list(mut out, m.dep_ids)
-    if dev {
-        out.push(", ")
-        out.push(quoted(m.rel_path))
-    }
-    out.push(");")
-    out
+    check_module(m)?
+    let path = path_literal(m, dev)
+    let out = std.text.Builder.with_capacity(wrapped_len(m, path))
+    wrap_module_into(mut out, m, path)
+    std.text.Builder.finish(move out)
 }
 
 /// The place in `modules` of each ID. The first module with an ID wins.
@@ -115,32 +164,27 @@ priv fn places(modules: Vec<BundleModule>) -> Map<u64, u64> {
     out
 }
 
-/// The number of the module at `place` in the graph, and the other way around. The graph wants the
-/// entry to be module 0, so that one and the entry trade numbers.
-priv fn node_of(place: u64, entry: u64) -> u64 {
-    if place == entry { 0 } else if place == 0 { entry } else { place }
-}
-
 /// The places of the modules in the order of the bundle: what the entry reaches, depth first in
-/// import order, and then the others as they came.
+/// import order, and then the others as they came. The reached part is the `order` of
+/// `bp_graph.analyze_text`.
 priv fn bundle_order(modules: Vec<BundleModule>, at: Map<u64, u64>, entry_id: u64) -> Vec<u64> {
-    let order: Vec<u64> = []
+    let order: Vec<u64> = Vec.with_capacity(modules.len())
     let unseen = Vec.filled(modules.len(), true)
     if at.get_cloned(entry_id) is .Some(entry) {
-        let edges: str = ""
-        for i in 0..modules.len() {
-            let own = node_of(i, entry)
-            edges.push("$own\t\n")
-            for dep in modules[i].dep_ids {
-                if at.get_cloned(dep) is .Some(place) { edges.push("$own\t${node_of(place, entry)}\n") }
+        // Each frame is a place and the index of its next import.
+        let stack: Vec<(u64, u64)> = [(entry, 0)]
+        unseen[entry] = false
+        order.push(entry)
+        while (try stack.pop()).ok() is .Some(frame) {
+            let (place, next) = frame
+            if next == modules[place].dep_ids.len() { continue }
+            stack.push((place, next + 1))
+            let .Some(child) = at.get_cloned(modules[place].dep_ids[next]) else { continue }
+            if unseen[child] {
+                unseen[child] = false
+                order.push(child)
+                stack.push((child, 0))
             }
-        }
-        let report = bp_graph.analyze_text(edges, []) ?? "{\"order\":[]}"
-        let graph = try { std.json.decode<GraphReport>(report)? } catch { std.json.Bad { .. } => GraphReport { order: [] } }
-        for node in graph.order {
-            let place = node_of(node, entry)
-            unseen[place] = false
-            order.push(place)
         }
     }
     for i in 0..modules.len() {
@@ -163,14 +207,16 @@ priv fn inverse_of(modules: Vec<BundleModule>, at: Map<u64, u64>, order: [u64]) 
             importers[target].push(id)
         }
     }
-    let out: str = "{"
+    let out = std.text.Builder.from_str("{")
     for place in order {
-        if out.len() > 1 { out.push(",") }
-        out.push("\"${modules[place].id}\":")
+        if out.len() > 1 { out.push_byte(',') }
+        out.push_byte('"')
+        out.push_u64(modules[place].id)
+        out.push_str("\":")
         push_id_list(mut out, importers[place])
     }
-    out.push("}")
-    out
+    out.push_byte('}')
+    std.text.Builder.finish(move out)
 }
 
 /// The bundle that runs `entry_id`: the prelude, the polyfills, the modules, and `__r(..)` for the
@@ -182,29 +228,72 @@ priv fn inverse_of(modules: Vec<BundleModule>, at: Map<u64, u64>, order: [u64]) 
 pub fn assemble_bundle(modules: Vec<BundleModule>, entry_id: u64, opts: BundleOptions) -> AssembledBundle fails { BundleError } {
     check_id(entry_id, "entry ID")?
     for id in opts.run_before_entry { check_id(id, "setup module ID")? }
-    let code = metro_prelude(opts.dev)
-    for source in opts.polyfills {
-        code.push("(function(global) {\n")
-        code.push(source)
-        code.push("\n})(globalThis);\n")
-    }
-    let prelude_lines = count_line_ends(code)
+    let prelude = metro_prelude(opts.dev)
     let at = places(modules)
     let order = bundle_order(modules, at, entry_id)
-    let spans: Vec<ModuleSpan> = Vec.with_capacity(modules.len())
-    let line = prelude_lines
-    for place in order {
-        let wrapped = wrap_module(modules[place], opts.dev)?
-        let line_count = count_line_ends(wrapped) + 1
-        spans.push(ModuleSpan { id: modules[place].id, rel_path: modules[place].rel_path.clone(), start_line: line, line_count })
-        line += line_count
-        code.push(wrapped)
-        code.push("\n")
+
+    // The size of the whole bundle comes first, so that its buffer never grows.
+    let paths: Vec<str> = Vec.with_capacity(order.len())
+    let total = prelude.len() + "__r();\n".len() + digits(entry_id)
+    for source in opts.polyfills {
+        total += "(function(global) {\n".len() + source.len() + "\n})(globalThis);\n".len()
     }
-    for id in opts.run_before_entry { code.push("__r($id);\n") }
-    code.push("__r($entry_id);\n")
-    if opts.source_map_url is .Some(url) { code.push("//# sourceMappingURL=$url\n") }
-    AssembledBundle { code, prelude_lines, spans, inverse_json: inverse_of(modules, at, order) }
+    for place in order {
+        check_module(modules[place])?
+        let path = path_literal(modules[place], opts.dev)
+        total += wrapped_len(modules[place], path) + "\n".len()
+        paths.push(path)
+    }
+    for id in opts.run_before_entry { total += "__r();\n".len() + digits(id) }
+    if opts.source_map_url is .Some(url) { total += "//# sourceMappingURL=\n".len() + url.len() }
+
+    let out = std.text.Builder.with_capacity(total)
+    out.push_str(prelude)
+    for source in opts.polyfills {
+        out.push_str("(function(global) {\n")
+        out.push_str(source)
+        out.push_str("\n})(globalThis);\n")
+    }
+    let prelude_end = out.len()
+    // Where each module ends, before its final newline.
+    let ends: Vec<u64> = Vec.with_capacity(order.len())
+    for i in 0..order.len() {
+        wrap_module_into(mut out, modules[order[i]], paths[i])
+        ends.push(out.len())
+        out.push_byte('\n')
+    }
+    for id in opts.run_before_entry {
+        out.push_str("__r(")
+        out.push_u64(id)
+        out.push_str(");\n")
+    }
+    out.push_str("__r(")
+    out.push_u64(entry_id)
+    out.push_str(");\n")
+    if opts.source_map_url is .Some(url) {
+        out.push_str("//# sourceMappingURL=")
+        out.push_str(url)
+        out.push_byte('\n')
+    }
+    let code = std.text.Builder.finish(move out)
+
+    let prelude_lines: u64 = 0
+    let spans: Vec<ModuleSpan> = []
+    if opts.need_spans {
+        prelude_lines = count_line_ends(code[..prelude_end])
+        spans = Vec.with_capacity(order.len())
+        let line = prelude_lines
+        let start = prelude_end
+        for i in 0..order.len() {
+            let place = order[i]
+            let line_count = count_line_ends(code[start..ends[i]]) + 1
+            spans.push(ModuleSpan { id: modules[place].id, rel_path: modules[place].rel_path.clone(), start_line: line, line_count })
+            line += line_count
+            start = ends[i] + 1
+        }
+    }
+    let inverse_json = if opts.need_inverse { inverse_of(modules, at, order) } else { "" }
+    AssembledBundle { code, prelude_lines, spans, inverse_json }
 }
 
 /// The `[[id, code], ..]` that a `/rattle-hot` client takes as `added` or `modules`. It calls each

@@ -3,15 +3,42 @@ namespace bp_transform
 // Only evaluate a complete condition. A literal embedded in a larger
 // expression (e.g. typeof x === "string") is not a constant condition.
 priv fn truth(t:Vec<Token>,start:u64,end:u64) -> Option<bool> {
+    boolean_value(t,start,end,0)
+}
+
+priv fn boolean_value(t:Vec<Token>,start:u64,end:u64,depth:u64) -> Option<bool> {
+    if depth >= 64 { return .None }
     let a = start
     let b = end
     let invert = false
     while a < b {
-        if t[a].raw == "(" && t[a].pair == b-1 { a += 1; b -= 1 }
-        else if t[a].raw == "!" && (a+2 == b || t[a+1].raw == "(" && t[a+1].pair == b-1 || t[a+1].raw == "!") {
-            invert = !invert
-            a += 1
-        } else { break }
+        if t[a].raw == "(" && t[a].pair == b-1 { a += 1; b -= 1; continue }
+        let atom = a
+        while atom < b && t[atom].raw == "!" { atom += 1 }
+        if atom == a || atom >= b || next_token(t,atom) != b { break }
+        if (atom-a)%2 == 1 { invert = !invert }
+        a = atom
+    }
+    if a >= b { return .None }
+    // Split at the first OR, falling back to the first AND. Even a dead
+    // RHS must be scanned for lower-precedence comma and conditional syntax.
+    let op = b
+    let i = a
+    while i < b {
+        let p = t[i].raw
+        if p == "," || p == "?" && !optional_chain(t,i) { return .None }
+        if (p == "|" || p == "&") && t[i+1].raw == p {
+            if t[i+2].raw == "=" { return .None }
+            if op == b || p == "|" && t[op].raw == "&" { op = i }
+            i += 2
+        } else { i = next_token(t,i) }
+    }
+    if op < b {
+        if boolean_value(t,a,op,depth+1) is .Some(left) {
+            if left == (t[op].raw == "|") { return .Some(left != invert) }
+            if boolean_value(t,op+2,b,depth+1) is .Some(right) { return .Some(right != invert) }
+        }
+        return .None
     }
     let x = t[a].raw
     if a+1 == b && (x == "true" || x == "false") { return .Some((x == "true") != invert) }
@@ -85,16 +112,28 @@ priv fn needs_gap(x:str,y:str) -> bool {
         b == 61 && !word(a) || a == 61 && b == 62
 }
 
-// Conservatively retain declarations, including Annex B block functions.
-priv fn hoisted(t:Vec<Token>,start:u64,end:u64) -> bool {
-    for j in start..end {
-        if t[j].raw == "var" || t[j].raw == "function" { return true }
+priv fn strict_directive(t:Vec<Token>) -> bool {
+    let i:u64 = 1
+    while t[i].raw.starts_with("'") || t[i].raw.starts_with("\"") {
+        let next = t[i+1].raw
+        if next != ";" && (t[i+1].line == t[i].line || !(next == "if" || next == "{" || word(byte(next,0)) && next != "in" && next != "instanceof")) { return false }
+        if t[i].raw == "'use strict'" || t[i].raw == "\"use strict\"" { return true }
+        i += 1
+        if next == ";" { i += 1 }
     }
     false
 }
-priv fn compact(input:ResultCode,json:bool) -> ResultCode {
+
+// Annex B block functions can escape their block only in sloppy scripts.
+priv fn hoisted(t:Vec<Token>,start:u64,end:u64,strict:bool) -> bool {
+    for j in start..end {
+        if t[j].raw == "var" || !strict && t[j].raw == "function" { return true }
+    }
+    false
+}
+priv fn compact(input:ResultCode,json:bool,t:Vec<Token>) -> ResultCode {
     let s = input.text
-    let t = lex(s,false)
+    let strict = input.esm || strict_directive(t)
     let limit = t.len()-8
     // Forward jumps discard dead ranges without rescanning or copying the live
     // body. Nested ternaries can share the same closing token.
@@ -102,12 +141,15 @@ priv fn compact(input:ResultCode,json:bool) -> ResultCode {
     let close = Vec.filled<u64>(t.len(),0)
     let lines:Vec<i64> = [0]
     let out = ""
+    std.text.reserve(mut out,s.len())
     let i:u64 = 1
     let last:u64 = 0
-    let prev = ""
+    let synthetic = ""
     while i <= limit {
+        let prev = if synthetic.is_empty() { s[t[last].start..t[last].end] } else { synthetic }
         if close[i] > 0 {
             for _ in 0..close[i] { out.push(")") }
+            synthetic = ")"
             prev = ")"
         }
         if i == limit { break }
@@ -117,54 +159,54 @@ priv fn compact(input:ResultCode,json:bool) -> ResultCode {
             let body = next_token(t,i+1)
             if t[body].raw == "{" && truth(t,i+2,body-1) is .Some(taken) {
                 let after = next_token(t,body)
-                if !taken && !hoisted(t,body,after) {
+                if !taken && !hoisted(t,body,after,strict) {
                     if t[after].raw == "else" {
                         let first = t[after+1].raw
                         if t[i].line > t[last].line && (value_end(t,last) || prev == "}") &&
                            (first == "(" || first == "[" || first == "+" || first == "-" || first.starts_with("/") || first.starts_with("`")) {
                             out.push(";")
-                            prev = ";"
+                            synthetic = ";"
                         }
                         i = after+1
                     }
                     else {
                         // Leave an empty statement for an enclosing loop, label
                         // or unbraced if, and preserve an earlier ASI boundary.
-                        if !prev.is_empty() && prev != ";" && prev != "{" && prev != "}" { out.push(";"); prev = ";" }
+                        if !prev.is_empty() && prev != ";" && prev != "{" && prev != "}" { out.push(";"); synthetic = ";" }
                         i = after
                     }
                     continue
                 }
                 if taken && t[after].raw != "else" { i = body; continue }
                 let end = branch_end(t,after+1)
-                if taken && end > after+1 && !hoisted(t,after+1,end) { jump[after] = end; i = body; continue }
+                if taken && end > after+1 && !hoisted(t,after+1,end,strict) { jump[after] = end; i = body; continue }
             }
         }
         let (q,colon,end) = conditional(t,i)
         if q > i && truth(t,i,q) is .Some(taken) {
             if !out.is_empty() && t[i].line > t[last].line { out.push("\n"); lines.push((t[i].line-1).to_i64()) }
             out.push("(")
-            prev = "("
+            synthetic = "("
             last = i
             close[end] += 1
             if taken { jump[colon] = end; i = q+1 } else { i = colon+1 }
             continue
         }
-        let raw = s[t[i].start..t[i].end].clone()
+        let raw = s[t[i].start..t[i].end]
         if raw.is_empty() { return input.clone() }
         if t[i].interpolation {
-            append_span(mut out,mut lines,s[t[last].end..t[i].start].clone(),t[last].line)
+            append_span(mut out,mut lines,s[t[last].end..t[i].start],t[last].line)
         } else if !prev.is_empty() && t[last].end < t[i].start {
             // Keep ambiguous line breaks, including restricted productions
             // and continuations starting with a call or index expression.
             let gap = s[t[last].end..t[i].start]
-            if !json && line_count(gap) > 1 && prev != ";" && prev != "{" && p != "}" && prev != "," {
+            if !json && t[i].line > t[last].line && prev != ";" && prev != "{" && p != "}" && prev != "," && line_count(gap) > 1 {
                 out.push("\n")
                 lines.push((t[i].line-1).to_i64())
             } else if needs_gap(prev,raw) { out.push(" ") }
         }
         append_span(mut out,mut lines,raw,t[i].line)
-        prev = raw
+        synthetic = ""
         last = i
         i += 1
     }

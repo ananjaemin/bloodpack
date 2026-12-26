@@ -360,6 +360,7 @@ priv fn properties(t:Vec<Token>,a:u64) -> str {
 priv fn strip(s:str,t:Vec<Token>,depth:u64) -> str fails { TransformError } {
     if depth >= 64 { fail invalid(t[1]) }
     let out = ""
+    std.text.reserve(mut out,s.len())
     let at:u64 = 0
     let i:u64 = 1
     let inserts = Vec.filled<str>(t.len(),"")

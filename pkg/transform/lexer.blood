@@ -20,7 +20,9 @@ priv fn newline(s:str,i:u64) -> bool {
 priv fn advance(mut l: Lexer, s: str, stop: u64) {
     while l.pos < stop && l.pos < s.len() {
         let c = s.byte(l.pos)
-        if c < 128 || c >= 192 {
+        if c < 128 && c != 10 && c != 13 {
+            l.col += 1
+        } else if c < 128 || c >= 192 {
             let n: u64 = if c >= 240 { 2 } else { 1 }
             l.col += n
             if newline(s,l.pos) {
@@ -29,6 +31,62 @@ priv fn advance(mut l: Lexer, s: str, stop: u64) {
             }
         }
         l.pos += 1
+    }
+}
+priv fn token_text(source:str,start:u64,end:u64) -> str {
+    let s = source[start..end]
+    if s.len() == 1 {
+        return match source.byte(start) {
+            40 => "("
+            41 => ")"
+            123 => "{"
+            125 => "}"
+            91 => "["
+            93 => "]"
+            44 => ","
+            59 => ";"
+            46 => "."
+            58 => ":"
+            61 => "="
+            43 => "+"
+            45 => "-"
+            42 => "*"
+            47 => "/"
+            33 => "!"
+            63 => "?"
+            60 => "<"
+            62 => ">"
+            38 => "&"
+            124 => "|"
+            94 => "^"
+            126 => "~"
+            37 => "%"
+            _ => s.clone()
+        }
+    }
+    if s.len() > 8 { return s.clone() }
+    match s {
+        "if" => "if"
+        "else" => "else"
+        "for" => "for"
+        "var" => "var"
+        "let" => "let"
+        "const" => "const"
+        "return" => "return"
+        "function" => "function"
+        "null" => "null"
+        "true" => "true"
+        "false" => "false"
+        "this" => "this"
+        "new" => "new"
+        "case" => "case"
+        "break" => "break"
+        "typeof" => "typeof"
+        "void" => "void"
+        "in" => "in"
+        "of" => "of"
+        "=>" => "=>"
+        _ => s.clone()
     }
 }
 priv fn emit(mut l: Lexer, s: str, stop: u64, move raw: str) {
@@ -200,7 +258,7 @@ priv fn try_element(mut l: Lexer,s: str) -> bool {
 priv fn group(mut l: Lexer,s: str) {
     let a = l.tokens.len()
     let i = l.pos
-    emit(mut l,s,i+1,s[i..i+1].clone())
+    emit(mut l,s,i+1,token_text(s,i,i+1))
     // Bound the stack even for malformed input. Unwind with synthetic closers.
     let parent = l.parent
     l.parent = a
@@ -271,7 +329,7 @@ priv fn scan(mut l: Lexer,s: str,nested: bool) {
             j = quoted(s,j,47)
             while j > i+1 && word(byte(s,j)) { j += 1 }
         } else if c == 61 && d == 62 || c == d && (c == 43 || c == 45) { j += 1 }
-        emit(mut l,s,j,s[i..j].clone())
+        emit(mut l,s,j,token_text(s,i,j))
         if nested && (c == 41 || c == 93 || c == 125) { return }
     }
     if nested { emit(mut l,s,s.len(),"") }
@@ -281,7 +339,7 @@ priv fn lex(s: str,jsx: bool) -> Vec<Token> {
     lex_source(s,jsx,mut reset)
 }
 priv fn lex_source(s:str,jsx:bool,mut reset:bool) -> Vec<Token> {
-    let l = Lexer {tokens: [],pos:0,line:1,col:0,jsx,parent:0,depth:0,work:s.len()*8}
+    let l = Lexer {tokens: Vec.with_capacity<Token>(s.len()/5+16),pos:0,line:1,col:0,jsx,parent:0,depth:0,work:s.len()*8}
     emit(mut l,s,0,"")
     if byte(s,0) == 239 && byte(s,1) == 187 && byte(s,2) == 191 { advance(mut l,s,3) }
     scan(mut l,s,false)

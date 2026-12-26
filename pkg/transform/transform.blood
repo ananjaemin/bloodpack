@@ -51,10 +51,10 @@ pub fn transform(source: str, options: TransformOptions) -> TransformOutput fail
         let lines = Vec.new<i64>()
         for k in 0..line_count(s) { lines.push(k.to_i64()) }
         let json = ResultCode {text:"module.exports = $s;",esm:false,lines}
-        if options.minify { json = compact(json,true) }
+        if options.minify { json = compact(json,true,lex(json.text,false)) }
         return TransformOutput {code:json.text, is_esm:false,uses_jsx:false,orig_lines:json.lines,synthetic_deps:[]}
     }
-    let jsx = jsx_file(options.filename)
+    let jsx = jsx_file(options.filename) && (s.contains("/>") || s.contains("</"))
     let reset = false
     let t = lex_source(s,jsx,mut reset)
     let uses = false
@@ -64,10 +64,20 @@ pub fn transform(source: str, options: TransformOptions) -> TransformOutput fail
         if p == "<jsx" { uses = true }
     }
     let js = if uses { render(s,t,1,t.len()-8,0,s.len(),options.jsx,0)? } else { s.clone() }
-    let plain = strip(js,lex(js,false),0)?
-    if options.dev && options.fast_refresh { plain = refresh(plain,lex(plain,false),reset) }
-    let code = lower(plain,lex(plain,false),options,uses)?
-    if options.minify { code = compact(code,false) }
+    // Failed JSX probes restore the cursor and discard speculative tokens.
+    if uses { t = lex(js,false) }
+    let plain = strip(js,t,0)?
+    if plain != js { t = lex(plain,false) }
+    if options.dev && options.fast_refresh {
+        let refreshed = refresh(plain,t,reset)
+        if refreshed != plain { t = lex(refreshed,false) }
+        plain = move refreshed
+    }
+    let code = lower(plain,t,options,uses)?
+    if options.minify {
+        if code.text != plain { t = lex(code.text,false) }
+        code = compact(code,false,t)
+    }
     let deps = Vec.new<str>()
     if uses && options.jsx == .Automatic { deps.push(runtime_name(options)) }
     TransformOutput {code:code.text,is_esm:code.esm,uses_jsx:uses,orig_lines:code.lines,synthetic_deps:deps}

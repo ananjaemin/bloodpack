@@ -62,10 +62,12 @@ priv fn lower(s: str) -> str {
 }
 pub fn extract(source: str, filename: str) -> ExtractResult {
     let result = ExtractResult {edges:[],computed:[],contexts:[]}
+    let has_require = source.contains("require")
+    if !has_require && !source.contains("import") && !source.contains("export") { return move result }
     let name = lower(filename)
     if name.ends_with(".json") { return move result }
     let t = lex(source,!name.ends_with("ts"))
-    let hidden = shadows(t)
+    let hidden:Vec<bool> = if has_require { shadows(t) } else { [] }
     let alias = false
     for i in 1..t.len()-8 {
         if t[i].line != t[i-1].line || t[i].raw == ";" || t[i].raw == "{" || t[i].raw == "}" { alias = false }

@@ -154,12 +154,18 @@ priv fn env_read(t:Vec<Token>,i:u64) -> bool {
 }
 priv fn lower(s:str,t:Vec<Token>,o:TransformOptions,uses:bool) -> ResultCode fails { TransformError } {
     let limit = t.len()-8
-    let bindings = scopes(t)
     let refs = Vec.new<ImportRef>()
     let imports = Vec.new<Change>()
     let getters = ""
     let esm = false
+    let needs_lower = uses && o.jsx == .Automatic || s.starts_with("#!")
     for i in 1..limit {
+        let raw = t[i].raw
+        // Keep the malformed JSX check in the full pass, including nested expressions.
+        if raw == "import" || raw == "export" || raw == "<" || raw == "__DEV__" || raw == "Platform" ||
+           raw == "require" && !o.dep_map.is_empty() || raw == "process" && !o.env_defines.is_empty() {
+            needs_lower = true
+        }
         if t[i].parent != 0 || t[i-1].raw == "." { continue }
         let p = t[i].raw
         let n = t[i+1].raw
@@ -169,7 +175,14 @@ priv fn lower(s:str,t:Vec<Token>,o:TransformOptions,uses:bool) -> ResultCode fai
             imports.push(module_change(t,i,o,mut refs)?)
         }
     }
+    if !needs_lower {
+        let lines = Vec.new<i64>()
+        for k in 0..line_count(s) { lines.push(k.to_i64()) }
+        return ResultCode {text:s.clone(),esm:false,lines}
+    }
+    let bindings = scopes(t)
     let body = ""
+    std.text.reserve(mut body,s.len())
     let body_lines:Vec<i64> = [0]
     let i:u64 = 1
     let at:u64 = 0
@@ -270,14 +283,14 @@ priv fn lower(s:str,t:Vec<Token>,o:TransformOptions,uses:bool) -> ResultCode fai
             i += 1
             continue
         }
-        append_span(mut body,mut body_lines,s[at..t[i].start].clone(),line)
+        append_span(mut body,mut body_lines,s[at..t[i].start],line)
         at = t[j-1].end
         pad(mut replacement,s[t[i].start..at],false)
         append_span(mut body,mut body_lines,replacement,t[i].line)
         line = t[j-1].line
         i = j
     }
-    append_span(mut body,mut body_lines,s[at..s.len()].clone(),line)
+    append_span(mut body,mut body_lines,s[at..s.len()],line)
     let head = ""
     let lines:Vec<i64> = [0]
     if esm || uses && o.jsx == .Automatic && (t[1].raw == "'use strict'" || t[1].raw == "\"use strict\"") { head.push("'use strict';") }

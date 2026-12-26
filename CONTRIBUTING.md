@@ -33,8 +33,8 @@ BP_TEST_HERMESC=/path/to/hermesc blood test --release
 # Lint workspace packages
 blood lint app pkg/bundle pkg/extract pkg/graph pkg/hmr pkg/resolver pkg/sourcemap pkg/transform pkg/watch
 
-# Build the standalone release binary (~2.4 MB)
-blood build app --release -o ./bloodpack
+# Build the standalone release binary (~2.3 MB)
+blood build app --release --opt 3 --lto thin -o ./bloodpack
 ```
 
 ### Benchmark Reproduction

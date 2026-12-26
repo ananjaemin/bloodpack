@@ -668,11 +668,18 @@ priv fn cache_path(cwd: str, dir: Option<str>) -> Option<str> {
     .Some(bp_resolver.normalize(if path.starts_with("/") { path.clone() } else { "$cwd/$path" }))
 }
 
-/// Writes a file, and makes the directories above it.
+/// Writes a file, and makes the directories above it. It writes in place, so that `/dev/null` works
+/// and a link or a file keeps what it is and its mode. It does not wait for the disk, which takes
+/// longer than a build from the cache.
 priv fn write_output(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = std.path.parent(path) ?? ""
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
-    std.sys.Fs.write(path, bytes.to_vec())?
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    let written = try std.sys.Fs.write_all(fd, bytes)
+    let closed = try std.sys.Fs.close(move fd)
+    // The descriptor does not know the path.
+    if written is .Err(e) { fail std.sys.io(e.kind, path) }
+    closed?
 }
 
 /// Builds and writes what `a` asks for, and answers with the summary of it.
@@ -692,6 +699,7 @@ priv fn bundle_to_outputs(a: BundleArgs) needs { std.sys.Host, std.tasks.Tasks }
         jsx: a.jsx,
         fast_refresh: a.fast_refresh,
         source_map_url: url,
+        source_map: a.sourcemap_out.is_some(),
         cache_dir: cache_dir.clone(),
         minify: a.minify ?? !a.dev,
         polyfills: a.polyfills,
@@ -761,15 +769,18 @@ pub struct LiveApp {
     error: Option<str>
 }
 
-/// Builds the app and tells the clients what changed: an update, an error, the end of an error, or
-/// nothing.
-priv fn LiveApp.refresh(mut app: LiveApp, mut server: bp_hmr.HmrServer) needs { std.sys.Host, std.tasks.Tasks } {
+/// The one change that says that anything may have changed.
+priv fn any_change(root: str) -> Vec<bp_watch.FileChange> { [bp_watch.FileChange { kind: .Overflow, path: root.clone() }] }
+
+/// Builds the app after `changes` and tells the clients what changed: an update, an error, the end of
+/// an error, or nothing.
+priv fn LiveApp.refresh(mut app: LiveApp, mut server: bp_hmr.HmrServer, changes: Vec<bp_watch.FileChange>) needs { std.sys.Host, std.tasks.Tasks } {
     let entry = app.options.entry_rel.clone()
     let platform = app.options.platform.clone()
     let built = try {
         // The entry may have become a link since the last build.
         check_entry(app.options)?
-        rebuild_bundle(app.options, mut app.state)?
+        rebuild_bundle_incremental(app.options, mut app.state, changes)?
     } catch {
         AppBuildError { message } => {
             // One edit can arrive as several changes, and the app shows the error already.
@@ -838,7 +849,7 @@ priv fn LiveRoutes.refuse(mut r: LiveRoutes, mut server: bp_hmr.HmrServer, platf
 pub fn LiveRoutes.build(mut r: LiveRoutes, mut server: bp_hmr.HmrServer, platform: str, entry: str) needs { std.sys.Host, std.tasks.Tasks } {
     let key = bp_hmr.route_key(platform, entry)
     if r.routes.remove(key) is .Some(app) {
-        app.refresh(mut server)
+        app.refresh(mut server, any_change(r.base.root))
         r.routes.insert(key, app)
     } else {
         let options = BuildOptions {
@@ -854,7 +865,7 @@ pub fn LiveRoutes.build(mut r: LiveRoutes, mut server: bp_hmr.HmrServer, platfor
         } else {
             options.env_defines = load_env(r.base.root, platform, r.base.dev).env_defines
             let app = LiveApp { options, state: BuildState.new(), modules: Map.new(), revision: 0, error: .None }
-            app.refresh(mut server)
+            app.refresh(mut server, any_change(r.base.root))
             r.routes.insert(key, app)
         }
     }
@@ -868,8 +879,14 @@ pub fn LiveRoutes.build_pending(mut r: LiveRoutes, mut server: bp_hmr.HmrServer)
     for target in server.take_pending_builds() { r.build(mut server, target.platform, target.entry) }
 }
 
-/// Builds every app again after an edit, which may be one of a `.env` file.
+/// Builds every app again from scratch, for a caller that does not know what changed.
 pub fn LiveRoutes.refresh_all(mut r: LiveRoutes, mut server: bp_hmr.HmrServer) needs { std.sys.Host, std.tasks.Tasks } {
+    let changes = any_change(r.base.root)
+    r.refresh_changed(mut server, changes)
+}
+
+/// Builds every app again that `changes` may reach. One of them may be a `.env` file.
+pub fn LiveRoutes.refresh_changed(mut r: LiveRoutes, mut server: bp_hmr.HmrServer, changes: Vec<bp_watch.FileChange>) needs { std.sys.Host, std.tasks.Tasks } {
     for target in r.refused { let _ = server.clear_error(target.platform, target.entry) }
     r.refused = []
     let keys: Vec<str> = []
@@ -877,7 +894,7 @@ pub fn LiveRoutes.refresh_all(mut r: LiveRoutes, mut server: bp_hmr.HmrServer) n
     for key in keys {
         let .Some(app) = r.routes.remove(key) else { continue }
         app.options.env_defines = load_env(r.base.root, app.options.platform, r.base.dev).env_defines
-        app.refresh(mut server)
+        app.refresh(mut server, changes)
         r.routes.insert(key.clone(), app)
     }
 }
@@ -970,7 +987,7 @@ priv fn run_serve(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host, std.os.L
     }
     defer bp_hmr.HmrServer.close(move server)
     let bound = server.bound_port()
-    let .Ok(watcher) = (try bp_watch.ProjectWatcher.open(bp_watch.WatcherConfig { root: resolved_root.clone() })) else {
+    let .Ok(watcher) = (try bp_watch.ProjectWatcher.open(bp_watch.WatcherConfig { root: resolved_root.clone(), coalesce_ms: 2 })) else {
         std.sys.Stdio.eprintln("Cannot watch ${resolved_root}")
         return 1
     }
@@ -994,12 +1011,14 @@ priv fn run_serve(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host, std.os.L
         return 1
     }
     while true {
-        let .Ok(_) = (try server.step(50)) else { return 1 }
+        let .Ok(_) = (try server.step(3)) else { return 1 }
         live.build_pending(mut server)
-        let .Ok(changes) = (try watcher.poll_changes(10)) else {
+        let .Ok(changes) = (try watcher.poll_changes(0)) else {
             return 1
         }
-        if !changes.is_empty() { live.refresh_all(mut server) }
+        if changes.is_empty() { continue }
+        // After an overflow, the changes are not all that happened.
+        if changes[0].kind is .Overflow { live.refresh_all(mut server) } else { live.refresh_changed(mut server, changes) }
     }
     0
 }

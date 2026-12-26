@@ -1,0 +1,612 @@
+/// What a build leaves on the disk for the next one, in two files of the cache directory.
+///
+/// - A snapshot (`snap-*`) has everything that a bundle is put together from, and the state of all
+///   files and directories that led to it. While nothing of that changed, it is the bundle.
+/// - The modules (`mods-*`) are the results for single files. They hold for a text, whatever its times.
+///
+/// A number is written in groups of seven bits, and a text as its length and its bytes.
+namespace bloodpack
+
+/// Changes with the format, and whenever a package other than `bp_transform` gives another bundle for
+/// the same files.
+priv const SNAPSHOT_VERSION: str = "bp-snapshot-2"
+priv const MODULES_VERSION: str = "bp-modules-1"
+
+/// From how many paths on threads are worth their start.
+priv const PARALLEL_STATS: u64 = 128
+priv const STATS_PER_JOB: u64 = 64
+
+priv const NO_DIGEST: [u8; 32] = [0; 32]
+
+// ---------------------------------------------------------------------------------------------
+// Numbers and texts
+
+priv fn put_number(mut out: std.bytes.Bytes, n: u64) {
+    let rest = n
+    while rest >= 128 {
+        out.push_byte((rest & 127).to_u8() | 128)
+        rest = rest >> 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+priv fn put_text(mut out: std.bytes.Bytes, text: str) {
+    put_number(mut out, text.len())
+    out.push_str(text)
+}
+
+priv fn put_flag(mut out: std.bytes.Bytes, flag: bool) { out.push_byte(if flag { 1 } else { 0 }) }
+
+/// The readers answer `.None` where the bytes end too early or are not what a writer makes.
+priv fn take_byte(bytes: [u8], mut at: u64) -> Option<u8> {
+    if at >= bytes.len() { return .None }
+    let byte = bytes[at]
+    at += 1
+    .Some(byte)
+}
+
+priv fn take_number(bytes: [u8], mut at: u64) -> Option<u64> {
+    let n: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let byte = take_byte(bytes, mut at)?
+        if shift == 63 && byte > 1 { return .None }
+        n = n | ((byte & 127).to_u64() << shift)
+        if byte < 128 { return .Some(n) }
+        shift += 7
+        if shift > 63 { return .None }
+    }
+}
+
+/// How many entries follow. Each takes at least one byte, so a damaged count cannot ask for more.
+priv fn take_count(bytes: [u8], mut at: u64) -> Option<u64> {
+    let n = take_number(bytes, mut at)?
+    if n > bytes.len() - at { .None } else { .Some(n) }
+}
+
+priv fn take_text(bytes: [u8], mut at: u64) -> Option<str> {
+    let size = take_count(bytes, mut at)?
+    let start = at
+    at += size
+    (try std.bytes.to_str(bytes[start..at])).ok()
+}
+
+priv fn take_flag(bytes: [u8], mut at: u64) -> Option<bool> { .Some(take_byte(bytes, mut at)? == 1) }
+
+priv fn take_digest(bytes: [u8], mut at: u64) -> Option<[u8; 32]> {
+    if bytes.len() - at < 32 { return .None }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = bytes[at + i] }
+    at += 32
+    .Some(out)
+}
+
+priv fn put_texts(mut out: std.bytes.Bytes, texts: Vec<str>) {
+    put_number(mut out, texts.len())
+    for text in texts { put_text(mut out, text) }
+}
+
+priv fn take_texts(bytes: [u8], mut at: u64) -> Option<Vec<str>> {
+    let count = take_count(bytes, mut at)?
+    let out: Vec<str> = Vec.with_capacity(count)
+    for _ in 0..count { out.push(take_text(bytes, mut at)?) }
+    .Some(out)
+}
+
+priv fn put_numbers(mut out: std.bytes.Bytes, numbers: Vec<u64>) {
+    put_number(mut out, numbers.len())
+    for n in numbers { put_number(mut out, n) }
+}
+
+priv fn take_numbers(bytes: [u8], mut at: u64) -> Option<Vec<u64>> {
+    let count = take_count(bytes, mut at)?
+    let out: Vec<u64> = Vec.with_capacity(count)
+    for _ in 0..count { out.push(take_number(bytes, mut at)?) }
+    .Some(out)
+}
+
+/// The step from one line to the next is mostly 1, so it takes one byte. An even number is a step
+/// forward, and an odd one a step back.
+priv fn put_lines(mut out: std.bytes.Bytes, lines: Vec<i64>) {
+    put_number(mut out, lines.len())
+    let last: i64 = 0
+    for line in lines {
+        let step = line.wrapping_sub(last)
+        put_number(mut out, if step >= 0 { step.to_u64() * 2 } else { (-(step + 1)).to_u64() * 2 + 1 })
+        last = line
+    }
+}
+
+priv fn take_lines(bytes: [u8], mut at: u64) -> Option<Vec<i64>> {
+    let count = take_count(bytes, mut at)?
+    let out: Vec<i64> = Vec.with_capacity(count)
+    let last: i64 = 0
+    for _ in 0..count {
+        let n = take_number(bytes, mut at)?
+        let half = (n / 2).to_i64()
+        last = if n % 2 == 0 { last.wrapping_add(half) } else { last.wrapping_sub(half).wrapping_sub(1) }
+        out.push(last)
+    }
+    .Some(out)
+}
+
+/// A digest of `parts` in hexadecimal. The lengths keep two parts from running into each other.
+priv fn name_of(parts: Vec<str>) -> str {
+    let hash = std.crypto.Sha256.new()
+    for part in parts {
+        hash.update("${part.len()}:")
+        hash.update(part)
+    }
+    std.enc.hex_str(hash.finish())
+}
+
+// ---------------------------------------------------------------------------------------------
+// The state of the disk
+
+/// How a build used a path. `Listed` is a directory in which it looked for names, and `Dir` one that
+/// it only passed through. `Linked` is a listed directory in which it followed links: where they lead
+/// may change without any change of the directory itself.
+@derive(Copy, Eq)
+pub enum Use { File, Dir, Listed, Linked, Absent }
+
+/// The times in nanoseconds. No tool can set `changed` back, unlike `modified`.
+@derive(Copy, Eq)
+pub struct Stamp {
+    device: u64
+    inode: u64
+    inode_hi: u64
+    size: u64
+    modified: i64
+    changed: i64
+}
+
+/// A path that a snapshot depends on. `names` is a digest of a listing, or `NO_DIGEST`: a directory
+/// with other times still has the same names when a file in it was only written again.
+pub struct Watched {
+    use: Use
+    path: str
+    stamp: Stamp
+    names: [u8; 32]
+}
+
+priv fn stamp_of(stat: std.sys.Stat) -> Stamp {
+    Stamp { device: stat.dev, inode: stat.inode, inode_hi: stat.inode_hi, size: stat.len, modified: stat.modified.ns, changed: stat.changed.ns }
+}
+
+priv fn stat_at(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+}
+
+/// The names in a directory. `newest` is the last change of what its links lead to.
+@derive(Copy)
+priv struct Names {
+    digest: [u8; 32]
+    has_links: bool
+    newest: i64
+}
+
+/// The names in a directory, with their kinds, where links lead, and what is there. `.None` when it
+/// cannot be read.
+priv fn names_of(dir: str) -> Option<Names> needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    let has_links = false
+    let newest: i64 = std.i64.MIN
+    for entry in (try std.sys.Fs.list(dir)).ok()? {
+        // No name has a slash or a NUL.
+        lines.push(match entry.kind {
+            .File => "f/${entry.name}",
+            .Dir => "d/${entry.name}",
+            .Symlink => {
+                let link = "$dir/${entry.name}"
+                has_links = true
+                let kind: str = "none"
+                if stat_at(link) is .Some(target) {
+                    newest = std.num.max<i64>(newest, stamp_of(target).last_change())
+                    kind = match target.kind { .File => "f", .Dir => "d", .Symlink | .Other => "o" }
+                }
+                "l/${entry.name}/$kind/${(try std.sys.Fs.read_link(link)).ok()?}"
+            },
+            .Other => "o/${entry.name}",
+        })
+    }
+    lines.sort()
+    .Some(Names { digest: std.crypto.sha256(std.text.join(lines, "\0")), has_links, newest })
+}
+
+/// Whether the path is as it was in the build that made `w`.
+priv fn Watched.holds(w: Watched) -> bool needs { std.sys.Fs } {
+    let stat = stat_at(w.path)
+    if w.use is .Absent { return stat.is_none() }
+    let .Some(found) = stat else { return false }
+    let now = stamp_of(found)
+    if w.use is .File { return found.kind is .File && now == w.stamp }
+    if !(found.kind is .Dir) || now.device != w.stamp.device || now.inode != w.stamp.inode || now.inode_hi != w.stamp.inode_hi { return false }
+    if w.use is .Dir || (w.use is .Listed && now.modified == w.stamp.modified && now.changed == w.stamp.changed) { return true }
+    w.names != NO_DIGEST && names_of(w.path) is .Some(names) && names.digest == w.names
+}
+
+/// The start of a build by the clock of the disk that has the cache. That disk also dates what changes
+/// later, so a path with an earlier time is still what the build saw.
+@derive(Copy)
+pub struct Started { now: i64 }
+
+/// Makes the cache directory and notes the time. `.None` when nothing can be written there.
+priv fn start_build(dir: str) -> Option<Started> needs { std.sys.Fs, std.sys.Random } {
+    let name = "clock-${std.enc.hex_str((try std.sys.Random.bytes(8)).ok()?)}"
+    if (try (bp_bundle.DiskCache { dir: dir.clone() }).put_named(name, "")).is_err() { return .None }
+    let file = std.path.join(dir, "$name.bin")
+    let made = stat_at(file)
+    let _ = try std.sys.Fs.remove(file)
+    .Some(Started { now: stamp_of(made?).last_change() })
+}
+
+pub fn Stamp.last_change(s: Stamp) -> i64 { if s.changed == 0 { s.modified } else { s.changed } }
+
+/// The state of a path after a build that used it as `use`. `.None` when that may not be what the
+/// build saw, and then there is no snapshot.
+pub fn Started.watch(s: Started, use: Use, path: str) -> Option<Watched> needs { std.sys.Fs } {
+    let none = Stamp { device: 0, inode: 0, inode_hi: 0, size: 0, modified: 0, changed: 0 }
+    let .Some(stat) = stat_at(path) else {
+        // The resolver also lists directories that are not there.
+        return if use is .Absent | .Listed | .Linked { .Some(Watched { use: .Absent, path: path.clone(), stamp: none, names: NO_DIGEST }) } else { .None }
+    }
+    let stamp = stamp_of(stat)
+    if use is .Dir { return if stat.kind is .Dir { .Some(Watched { use, path: path.clone(), stamp, names: NO_DIGEST }) } else { .None } }
+    if use is .File && !(stat.kind is .File) { return .None }
+    if stat.kind is .Dir {
+        if stamp.last_change() >= s.now { return .None }
+        let unnamed = Watched { use: .Listed, path: path.clone(), stamp, names: NO_DIGEST }
+        // The links of packages are many, and the resolver tells which of them it followed.
+        if !(use is .Linked) && "$path/".contains("/node_modules/") { return .Some(unnamed) }
+        let .Some(names) = names_of(path) else { return if use is .Linked { .None } else { .Some(unnamed) } }
+        if names.newest >= s.now { return .None }
+        return .Some(Watched { use: if names.has_links { .Linked } else { .Listed }, names: names.digest, ..unnamed })
+    }
+    // For the resolver, a manifest that it cannot read is absent too.
+    if !(stat.kind is .File) || stamp.last_change() >= s.now { return .None }
+    .Some(Watched { use: .File, path: path.clone(), stamp, names: NO_DIGEST })
+}
+
+/// The first and last place of each job over `count` paths.
+priv fn stat_jobs(count: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    while at < count {
+        out.push(at)
+        at += STATS_PER_JOB
+    }
+    out
+}
+
+/// Whether nothing in `paths` changed.
+priv fn all_hold(paths: Vec<Watched>, parallel: bool) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let answers = map_jobs(stat_jobs(paths.len()), parallel && paths.len() >= PARALLEL_STATS, |from: u64| -> bool {
+        for i in from..std.num.min<u64>(from + STATS_PER_JOB, paths.len()) { if !paths[i].holds() { return false } }
+        true
+    })
+    !answers.contains(false)
+}
+
+/// The paths that a build used, each once per use.
+pub struct Uses {
+    list: Vec<(Use, str)>
+    listed: Set<str>
+    seen: Set<str>
+}
+
+pub fn Uses.add(mut u: Uses, use: Use, path: str) {
+    let mark: str = match use { .File => "F", .Dir => "D", .Listed => "L", .Linked => "K", .Absent => "N" }
+    if !u.seen.insert("$mark$path") { return }
+    if use is .Listed | .Linked { u.listed.insert(path.clone()) }
+    u.list.push((use, path.clone()))
+}
+
+/// Takes in what `Session.observations_text` tells.
+pub fn Uses.add_observed(mut u: Uses, text: str) needs { std.sys.Fs } {
+    let absent: Vec<str> = []
+    for line in text.split("\n") {
+        if line.len() < 3 { continue }
+        let end = std.bytes.find_byte(line, 2, line.len(), '\t')
+        let path: str = line[2..end].clone()
+        match line.byte(0) {
+            'F' => u.add(.File, path),
+            'D' => u.add(.Dir, path),
+            'L' => u.add(.Listed, path),
+            _ => absent.push(path),
+        }
+    }
+    // A listing already tells what is not in a directory. But the resolver also calls a link to
+    // nothing absent, and a manifest that it cannot read.
+    for path in absent {
+        let is_there = (try std.sys.Fs.stat_os(std.path.OsPath.from_str(path))).is_ok()
+        if is_there || !u.listed.contains(std.path.parent(path) ?? "/") { u.add(.Absent, path) }
+    }
+}
+
+/// The state of all the paths, or `.None` when one may have changed since the build began.
+pub fn Uses.watch(u: Uses, started: Started, parallel: bool) -> Option<Vec<Watched>> needs { std.sys.Fs, std.tasks.Tasks } {
+    let made = map_jobs(stat_jobs(u.list.len()), parallel && u.list.len() >= PARALLEL_STATS, |from: u64| -> Vec<Option<Watched>> {
+        let out: Vec<Option<Watched>> = []
+        for i in from..std.num.min<u64>(from + STATS_PER_JOB, u.list.len()) { out.push(started.watch(u.list[i].0, u.list[i].1)) }
+        out
+    })
+    let all: Vec<Watched> = Vec.with_capacity(u.list.len())
+    for part in move made {
+        for item in move part {
+            let .Some(watched) = move item else { return .None }
+            all.push(watched)
+        }
+    }
+    .Some(all)
+}
+
+priv fn put_watched(mut out: std.bytes.Bytes, w: Watched) {
+    out.push_byte(match w.use { .File => 0, .Dir => 1, .Listed => 2, .Absent => 3, .Linked => 4 })
+    put_text(mut out, w.path)
+    if w.use is .Absent { return }
+    for n in [w.stamp.device, w.stamp.inode, w.stamp.inode_hi, w.stamp.size] { put_number(mut out, n) }
+    out.push_u64_le(w.stamp.modified.to_u64())
+    out.push_u64_le(w.stamp.changed.to_u64())
+    if w.use is .Listed | .Linked { out.push_bytes(w.names) }
+}
+
+priv fn take_word(bytes: [u8], mut at: u64) -> Option<i64> {
+    if bytes.len() - at < 8 { return .None }
+    at += 8
+    .Some(std.bytes.load_i64_le(bytes, at - 8))
+}
+
+priv fn take_watched(bytes: [u8], mut at: u64) -> Option<Watched> {
+    let use: Use = match take_byte(bytes, mut at)? {
+        0 => .File,
+        1 => .Dir,
+        2 => .Listed,
+        3 => .Absent,
+        4 => .Linked,
+        _ => return .None,
+    }
+    let path = take_text(bytes, mut at)?
+    let stamp = Stamp { device: 0, inode: 0, inode_hi: 0, size: 0, modified: 0, changed: 0 }
+    if use is .Absent { return .Some(Watched { use, path, stamp, names: NO_DIGEST }) }
+    stamp.device = take_number(bytes, mut at)?
+    stamp.inode = take_number(bytes, mut at)?
+    stamp.inode_hi = take_number(bytes, mut at)?
+    stamp.size = take_number(bytes, mut at)?
+    stamp.modified = take_word(bytes, mut at)?
+    stamp.changed = take_word(bytes, mut at)?
+    let names = if use is .Listed | .Linked { take_digest(bytes, mut at)? } else { NO_DIGEST }
+    .Some(Watched { use, path, stamp, names })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Snapshots
+
+/// What `assemble_bundle` makes a bundle from, and what only the build knows. The code of the bundle
+/// is not here: it is that of the modules, and putting it together takes no longer than reading it.
+priv struct Snapshot {
+    modules: Vec<bp_bundle.BundleModule>
+    entry_id: u64
+    polyfills: Vec<str>
+    run_before_entry: Vec<u64>
+    source_map: str
+    assets: Vec<bp_bundle.AssetInfo>
+    /// What the resolver printed.
+    warnings: Vec<str>
+}
+
+/// `config` is `config_of`, which has the options, the variables and the rules of `tsconfig.json`.
+priv fn snapshot_name(opts: BuildOptions, config: str) -> str {
+    let url: str = if opts.source_map_url is .Some(url) { "url $url" } else { "none" }
+    let digest = name_of([SNAPSHOT_VERSION.clone(), TRANSFORM_CACHE_VERSION.clone(), opts.root.clone(), opts.entry_abs.clone(), opts.entry_rel.clone(),
+        config.clone(), "${opts.polyfills} ${opts.source_map}", url])
+    "snap-$digest"
+}
+
+priv fn put_size(mut out: std.bytes.Bytes, size: Option<f64>) {
+    put_flag(mut out, size.is_some())
+    if size is .Some(x) { out.push_u64_le(x.to_bits()) }
+}
+
+priv fn take_float(bytes: [u8], mut at: u64) -> Option<f64> { .Some(std.f64.from_bits(take_word(bytes, mut at)?.to_u64())) }
+
+priv fn take_size(bytes: [u8], mut at: u64) -> Option<Option<f64>> {
+    if !take_flag(bytes, mut at)? { return .Some(.None) }
+    .Some(.Some(take_float(bytes, mut at)?))
+}
+
+priv fn put_asset(mut out: std.bytes.Bytes, a: bp_bundle.AssetInfo) {
+    put_texts(mut out, [a.name.clone(), a.asset_type.clone(), a.hash.clone(), a.http_server_location.clone(), a.file_system_location.clone()])
+    put_texts(mut out, a.files)
+    put_number(mut out, a.scales.len())
+    for scale in a.scales { out.push_u64_le(scale.to_bits()) }
+    put_size(mut out, a.width)
+    put_size(mut out, a.height)
+}
+
+priv fn take_asset(bytes: [u8], mut at: u64) -> Option<bp_bundle.AssetInfo> {
+    let texts = take_texts(bytes, mut at)?
+    if texts.len() != 5 { return .None }
+    let files = take_texts(bytes, mut at)?
+    let scales: Vec<f64> = []
+    for _ in 0..take_count(bytes, mut at)? { scales.push(take_float(bytes, mut at)?) }
+    let width = take_size(bytes, mut at)?
+    let height = take_size(bytes, mut at)?
+    .Some(bp_bundle.AssetInfo {
+        name: texts[0].clone(), asset_type: texts[1].clone(), width, height, files, scales,
+        hash: texts[2].clone(), http_server_location: texts[3].clone(), file_system_location: texts[4].clone(),
+    })
+}
+
+priv fn encode_snapshot(watched: Vec<Watched>, s: Snapshot) -> std.bytes.Bytes {
+    let size = s.source_map.len() + watched.len() * 200 + 4096
+    for m in s.modules { size += m.code.len() + 200 }
+    let out = std.bytes.Bytes.with_capacity(size)
+    put_number(mut out, watched.len())
+    for w in watched { put_watched(mut out, w) }
+    put_texts(mut out, s.warnings)
+    put_number(mut out, s.entry_id)
+    put_numbers(mut out, s.run_before_entry)
+    put_texts(mut out, s.polyfills)
+    put_number(mut out, s.assets.len())
+    for asset in s.assets { put_asset(mut out, asset) }
+    put_number(mut out, s.modules.len())
+    for m in s.modules {
+        put_number(mut out, m.id)
+        put_text(mut out, m.rel_path)
+        put_numbers(mut out, m.dep_ids)
+        put_text(mut out, m.code)
+    }
+    put_text(mut out, s.source_map)
+    out
+}
+
+/// The snapshot in `bytes`, unless one of the paths it depends on is not as it was.
+priv fn read_snapshot(bytes: [u8], parallel: bool) -> Option<Snapshot> needs { std.sys.Fs, std.tasks.Tasks } {
+    let at: u64 = 0
+    let watched: Vec<Watched> = []
+    for _ in 0..take_count(bytes, mut at)? { watched.push(take_watched(bytes, mut at)?) }
+    if !all_hold(watched, parallel) { return .None }
+    let warnings = take_texts(bytes, mut at)?
+    let entry_id = take_number(bytes, mut at)?
+    let run_before_entry = take_numbers(bytes, mut at)?
+    let polyfills = take_texts(bytes, mut at)?
+    let assets: Vec<bp_bundle.AssetInfo> = []
+    for _ in 0..take_count(bytes, mut at)? { assets.push(take_asset(bytes, mut at)?) }
+    let count = take_count(bytes, mut at)?
+    let modules: Vec<bp_bundle.BundleModule> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let id = take_number(bytes, mut at)?
+        let rel_path = take_text(bytes, mut at)?
+        let dep_ids = take_numbers(bytes, mut at)?
+        modules.push(bp_bundle.BundleModule { id, rel_path, dep_ids, code: take_text(bytes, mut at)? })
+    }
+    let source_map = take_text(bytes, mut at)?
+    if at != bytes.len() { return .None }
+    .Some(Snapshot { modules, entry_id, polyfills, run_before_entry, source_map, assets, warnings })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Modules
+
+/// `mods-*` for everything that the results depend on besides the text, the path and Fast Refresh.
+priv fn modules_name(opts: BuildOptions) -> str {
+    let digest = name_of([MODULES_VERSION.clone(), TRANSFORM_CACHE_VERSION.clone(), opts.root.clone(), opts.platform.clone(),
+        "${opts.dev} ${opts.minify} ${jsx_name(opts.jsx)}", defines_text(opts.env_defines)])
+    "mods-$digest"
+}
+
+/// The same file has another result with Fast Refresh.
+priv fn stored_key(path: str, fast_refresh: bool) -> str { if fast_refresh { "refresh:$path" } else { path.clone() } }
+
+priv fn put_requests(mut out: std.bytes.Bytes, r: Requests) {
+    put_number(mut out, r.edges.len())
+    for edge in r.edges {
+        put_text(mut out, edge.request)
+        out.push_byte(if edge.mode == "import" { 1 } else { 0 } + if edge.weak { 2 } else { 0 })
+    }
+    put_number(mut out, r.contexts.len())
+    for call in r.contexts {
+        put_texts(mut out, [call.ctx.directory.clone(), call.ctx.pattern.clone(), call.ctx.flags.clone(), call.ctx.mode.clone()])
+        put_flag(mut out, call.ctx.recursive)
+        put_numbers(mut out, [call.ctx.start, call.ctx.end, call.line])
+    }
+}
+
+priv fn take_requests(bytes: [u8], mut at: u64) -> Option<Requests> {
+    let r = Requests { edges: [], contexts: [] }
+    for _ in 0..take_count(bytes, mut at)? {
+        let request = take_text(bytes, mut at)?
+        let bits = take_byte(bytes, mut at)?
+        r.edges.push(Edge { request, mode: if (bits & 1) != 0 { "import" } else { "require" }, weak: (bits & 2) != 0 })
+    }
+    for _ in 0..take_count(bytes, mut at)? {
+        let texts = take_texts(bytes, mut at)?
+        let recursive = take_flag(bytes, mut at)?
+        let places = take_numbers(bytes, mut at)?
+        if texts.len() != 4 || places.len() != 3 { return .None }
+        r.contexts.push(ContextCall {
+            ctx: bp_extract.RequireContext {
+                directory: texts[0].clone(), recursive, pattern: texts[1].clone(), flags: texts[2].clone(), mode: texts[3].clone(),
+                start: places[0], end: places[1],
+            },
+            line: places[2],
+        })
+    }
+    .Some(r)
+}
+
+priv fn put_module(mut out: std.bytes.Bytes, key: str, m: Module) {
+    put_text(mut out, key)
+    out.push_bytes(m.digest)
+    put_requests(mut out, m.requests)
+    put_text(mut out, m.deps_key)
+    put_flag(mut out, m.jsx_runtime)
+    put_lines(mut out, m.lines)
+    put_text(mut out, m.code)
+}
+
+/// The modules by `stored_key`, or none when the bytes do not read back.
+priv fn read_modules(bytes: [u8]) -> Option<Map<str, Module>> {
+    let at: u64 = 0
+    let count = take_count(bytes, mut at)?
+    let out: Map<str, Module> = Map.with_capacity(count)
+    for _ in 0..count {
+        let key = take_text(bytes, mut at)?
+        let m = Module.empty("", "")
+        m.digest = take_digest(bytes, mut at)?
+        m.requests = take_requests(bytes, mut at)?
+        m.deps_key = take_text(bytes, mut at)?
+        m.jsx_runtime = take_flag(bytes, mut at)?
+        m.lines = take_lines(bytes, mut at)?
+        m.code = take_text(bytes, mut at)?
+        out.insert(key, m)
+    }
+    if at != bytes.len() { return .None }
+    .Some(out)
+}
+
+/// Reads the modules that earlier builds with these options left, once per set of options.
+pub fn BuildState.load_modules(mut s: BuildState, opts: BuildOptions) needs { std.sys.Fs } {
+    let .Some(dir) = opts.cache_dir else { return }
+    let name = modules_name(opts)
+    if s.stored_name == name { return }
+    let bytes = (bp_bundle.DiskCache { dir: dir.clone() }).get_named(name)
+    s.stored = if bytes is .Some(found) { read_modules(found) ?? Map.new() } else { Map.new() }
+    s.stored_name = name
+    s.unsaved = false
+    s.may_save = true
+}
+
+/// Writes the modules back when some are new. Only the first build with some options does: rewriting
+/// all of them takes longer than one edit is worth. Modules that this build did not use may be those
+/// of another entry, so they stay, but at most twice as many as it did use.
+pub fn BuildState.save_modules(mut s: BuildState, opts: BuildOptions) needs { std.sys.Fs, std.sys.Random } {
+    let others = std.mem.replace(mut s.stored, Map.new())
+    let .Some(dir) = opts.cache_dir else { return }
+    if !s.may_save { return }
+    s.may_save = false
+    if !s.unsaved { return }
+    let used: Set<str> = Set.new()
+    let count: u64 = 0
+    let body = std.bytes.Bytes.with_capacity(4_000_000)
+    s.memo.for_each { path, m =>
+        // Contexts and the other modules without a file are never reused.
+        if m.is_made || m.asks_more { return }
+        let key = stored_key(path, is_refreshed(opts, path, m.asset.is_some()))
+        put_module(mut body, key, m)
+        used.insert(key)
+        count += 1
+    }
+    if others.len() <= count * 2 {
+        others.for_each { key, m =>
+            if used.contains(key) { return }
+            put_module(mut body, key, m)
+            count += 1
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 10)
+    put_number(mut out, count)
+    out.push_bytes(body)
+    // A cache that cannot be written only costs time.
+    let _ = try (bp_bundle.DiskCache { dir: dir.clone() }).put_named(modules_name(opts), out.view_of())
+}

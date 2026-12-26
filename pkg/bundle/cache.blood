@@ -3,6 +3,9 @@
 ///
 /// An entry is `[key][SHA-256 of the body][body]`, and its name is the key in hexadecimal. Another
 /// input makes another entry, so whoever owns the directory decides when old ones go.
+///
+/// A named entry is `[SHA-256 of the body][body]` in `<name>.bin`, for what its owner replaces in
+/// place, such as the snapshot of a build.
 namespace bp_bundle
 
 pub struct DiskCache { pub dir: str }
@@ -48,25 +51,65 @@ priv fn private_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => if !(e.kind is .Exists) { fail e } }
 }
 
-/// Stores `data`. Readers see the old entry or the new one, never a part, and only this user can.
-pub fn DiskCache.put(c: DiskCache, key_parts: Vec<str>, data: [u8]) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
-    private_dir(c.dir)?
-    let key = key_of(key_parts)
-    let entry = std.bytes.Bytes.with_capacity(2 * DIGEST + data.len())
-    entry.push_bytes(key)
-    entry.push_bytes(std.crypto.sha256(data))
-    entry.push_bytes(data)
-    let path = entry_path(c, key)
+/// Puts `head` and then `body` at `path`, which is in the directory of the cache. The directory is
+/// only looked for when the first write says that something is missing.
+priv fn store(c: DiskCache, path: str, head: [u8], body: [u8])
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError }
+{
     let temp = "$path.${random_name()?}"
-    write_private(temp, entry)?
+    write_private(temp, head, body) catch { e => {
+        if !(e.kind is .NotFound) { fail e }
+        private_dir(c.dir)?
+        write_private(temp, head, body)?
+    } }
     errdefer { let _ = try std.sys.Fs.remove(temp) }
     std.sys.Fs.rename(temp, path)?
 }
 
+/// Stores `data`. Readers see the old entry or the new one, never a part, and only this user can.
+pub fn DiskCache.put(c: DiskCache, key_parts: Vec<str>, data: [u8]) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let key = key_of(key_parts)
+    let head = std.bytes.Bytes.with_capacity(2 * DIGEST)
+    head.push_bytes(key)
+    head.push_bytes(std.crypto.sha256(data))
+    store(c, entry_path(c, key), head.view_of(), data)?
+}
+
+/// Whether `name` can only mean a file right in the directory of the cache.
+priv fn plain_name(name: str) -> bool {
+    !name.contains("/") && !name.contains("\\") && !name.contains("..") && !name.contains("\0")
+}
+
+priv fn named_path(c: DiskCache, name: str) -> str {
+    std.path.join(c.dir, "$name.bin")
+}
+
+/// What `put_named` last stored under `name`. `.None` also for an entry that is damaged or cut
+/// short, and for a name with `/`, `\`, `..` or NUL.
+pub fn DiskCache.get_named(c: DiskCache, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !plain_name(name) { return .None }
+    let data = try { std.sys.Fs.read(named_path(c, name))? } catch { std.sys.IoError { .. } => return .None }
+    if data.len() < DIGEST { return .None }
+    let all = data.view_of()
+    if !std.bytes.eq(all[..DIGEST], std.crypto.sha256(all[DIGEST..])) { return .None }
+    .Some(data.slice(DIGEST, data.len()))
+}
+
+/// Replaces the entry `name` with `data`, atomically and for this user only. Fails for a name that
+/// `get_named` refuses.
+pub fn DiskCache.put_named(c: DiskCache, name: str, data: [u8]) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    if !plain_name(name) { fail std.sys.io(.Invalid, "a cache name cannot have a path in it") }
+    let sum = std.crypto.sha256(data)
+    store(c, named_path(c, name), sum, data)?
+}
+
 /// Writes a new file with mode 0600, or leaves none.
-priv fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn write_private(path: str, head: [u8], body: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
-    let written = try std.sys.Fs.write_all(fd, bytes)
+    let written = try {
+        std.sys.Fs.write_all(fd, head)?
+        std.sys.Fs.write_all(fd, body)?
+    }
     let closed = try std.sys.Fs.close(move fd)
     errdefer { let _ = try std.sys.Fs.remove(path) }
     written?

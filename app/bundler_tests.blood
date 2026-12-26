@@ -1,7 +1,12 @@
 /// Tests of the pipeline on files in a temporary directory.
 namespace bloodpack
 
-priv fn put(root: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { write_output("$root/$path", text)? }
+/// Replaces a file as most editors do, so it gets another inode and its directory another time.
+priv fn put(root: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = "$root/$path"
+    std.sys.Fs.make_dir_all(std.path.parent(file) ?? root)?
+    std.sys.Fs.write_atomic(file, text)?
+}
 
 priv fn options(root: str, entry: str) -> BuildOptions {
     BuildOptions { root: root.clone(), entry_abs: "$root/$entry", entry_rel: entry.clone() }
@@ -302,8 +307,8 @@ test "Fast Refresh registers the components of the app and not those of packages
             assert build_bundle(BuildOptions { cache_dir: .Some("$root/cache"), ..off.clone() })?.code == plain.code
             assert build_bundle(BuildOptions { cache_dir: .Some("$root/cache"), ..on.clone() })?.code == refreshed.code
         }
-        // Four files, and `App.js` and `index.js` again. The text of the package is that of the plain `App.js`.
-        assert std.sys.Fs.list("$root/cache")?.len() == 5
+        // A snapshot for each, and the modules of both in one file.
+        assert std.sys.Fs.list("$root/cache")?.len() == 3
 
         let mock = r#"
 const registered = [], signed = [];
@@ -884,5 +889,422 @@ test "serve keeps no app for an entry that is missing, no file or outside, and h
         assert live.routes.len() == MAX_SERVE_ROUTES && !live.routes.contains("ios:index.js")
 
         for platform in ["web", "", "ios:x"] { assert run_serve(["serve", "--platform", platform.clone()], root) == 2 }
+    }
+}
+
+/// Whether the next build with a cache takes its snapshot.
+priv fn has_snapshot(opts: BuildOptions) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let full = with_defaults(opts)
+    let name = snapshot_name(full, config_of(full, bp_resolver.load_tsconfig_paths(opts.root)))
+    let dir: str = opts.cache_dir.clone() ?? ""
+    let bytes = (bp_bundle.DiskCache { dir }).get_named(name)
+    if bytes is .Some(found) { read_snapshot(found, true).is_some() } else { false }
+}
+
+priv fn assets_text(assets: Vec<bp_bundle.AssetInfo>) -> str {
+    let out: str = ""
+    for a in assets {
+        out.push("${a.name} ${a.asset_type} ${a.hash} ${a.http_server_location} ${a.file_system_location} ${std.text.join(a.files, ",")}")
+        for scale in a.scales { out.push(" ${scale.to_bits()}") }
+        for size in [a.width, a.height] { out.push(if size is .Some(x) { " ${x.to_bits()}" } else { " none" }) }
+    }
+    out
+}
+
+/// What of two bundles differs, or "".
+priv fn difference(a: BuiltBundle, b: BuiltBundle) -> str {
+    if a.code != b.code { return "code" }
+    if a.source_map != b.source_map { return "source_map" }
+    if a.inverse_json != b.inverse_json { return "inverse_json" }
+    if a.module_count != b.module_count || a.entry_id != b.entry_id { return "count" }
+    if assets_text(a.assets) != assets_text(b.assets) { return "assets" }
+    if a.modules.len() != b.modules.len() { return "modules" }
+    for i in 0..a.modules.len() {
+        if a.modules[i].id != b.modules[i].id || a.modules[i].rel_path != b.modules[i].rel_path { return "module" }
+        if a.modules[i].code != b.modules[i].code || a.modules[i].dep_ids != b.modules[i].dep_ids { return "module ${a.modules[i].rel_path}" }
+    }
+    ""
+}
+
+/// An app that uses everything a snapshot has to watch.
+priv fn put_watched_app(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put_wide_app(root)?
+    put(root, "tsconfig.json", "{\"compilerOptions\":{\"paths\":{\"@/*\":[\"./src/*\"]}}}")?
+    put(root, "app.ts", "import './index';\nimport '@/theme';\nimport 'ui';\nglobalThis.pages = require.context('./pages', true, /\\.js$/);\n")?
+    put(root, "src/theme.ts", "export const theme: string = 'plain';\n")?
+    put(root, "src/dark.ts", "export const theme: string = 'dark';\n")?
+    put(root, "pages/home.js", "exports.name = 'home';\n")?
+    put(root, "pages/deep/about.js", "exports.name = 'about';\n")?
+    put(root, "node_modules/ui/package.json", "{\"name\":\"ui\",\"main\":\"lib/one.js\"}")?
+    put(root, "node_modules/ui/lib/one.js", "require('dep'); exports.ui = 'one';\n")?
+    put(root, "node_modules/ui/lib/two.js", "exports.ui = 'two';\n")?
+    put(root, "node_modules/dep/index.js", "exports.dep = 'outer';\n")?
+    put(root, "node_modules/react-native/package.json", "{\"name\":\"react-native\"}")?
+    put(root, "node_modules/react-native/Libraries/Core/InitializeCore.js", "globalThis.core = 1;\n")?
+    put(root, "node_modules/@react-native/js-polyfills/console.js", "global.log = [];\n")?
+}
+
+@timeout(ms: 60000)
+test "a snapshot gives the same bundle in every part" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put_watched_app(root)?
+        for dev in [true, false] {
+            for source_map in [true, false] {
+                let plain = BuildOptions { dev, minify: !dev, fast_refresh: true, source_map, source_map_url: .Some("a.map"), ..options(root, "app.ts") }
+                let cached = BuildOptions { cache_dir: .Some("$root/cache"), ..plain.clone() }
+                let want = build_bundle(plain)?
+                assert want.assets.len() == 1 && want.source_map.is_empty() == !source_map
+                assert !has_snapshot(cached)
+                assert difference(build_bundle(cached)?, want) == ""
+                assert has_snapshot(cached)
+                assert difference(build_bundle(cached)?, want) == ""
+                assert difference(build_bundle(BuildOptions { parallel: false, ..cached.clone() })?, want) == ""
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a snapshot ends with any change that may reach the bundle" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put_watched_app(root)?
+        let plain = options(root, "app.ts")
+        let cached = BuildOptions { cache_dir: .Some("$root/cache"), ..plain.clone() }
+        // A path, its new text, and whether the bundle is another one after it.
+        let edits: Vec<(str, str, bool)> = [
+            ("m3.tsx", "export const f3 = (x: number) => x;\n", true),
+            // The same size as before.
+            ("src/theme.ts", "export const theme: string = 'pl4in';\n", true),
+            ("shared.ios.js", "export const shared = 'only ios';\n", true),
+            ("m4.ios.tsx", "export const f4 = (x: number) => x + 4;\n", true),
+            (".env.local", "EXPO_PUBLIC_API=fresh\n", false),
+            (".env.development", "EXPO_PUBLIC_API=mode\n", false),
+            ("pages/new.js", "exports.name = 'new';\n", true),
+            ("pages/deep/deeper/last.js", "exports.name = 'last';\n", true),
+            ("tsconfig.json", "{\"compilerOptions\":{\"paths\":{\"@/theme\":[\"./src/dark\"]}}}", true),
+            ("package.json", "{\"name\":\"app\",\"browser\":{\"./style.js\":false}}", true),
+            ("node_modules/ui/package.json", "{\"name\":\"ui\",\"main\":\"lib/one\"}", false),
+            ("node_modules/ui/node_modules/dep/index.js", "exports.dep = 'inner';\n", true),
+            ("i.png", "other bytes", true),
+            ("i@2x.png", "twice", true),
+            ("node_modules/@react-native/js-polyfills/console.js", "global.log = [1];\n", true),
+            ("node_modules/@react-native/js-polyfills/error-guard.js", "global.guard = 1;\n", true),
+        ]
+        for edit in edits {
+            let before = build_bundle(cached)?.code.clone()
+            assert has_snapshot(cached)
+            put(root, edit.0, edit.1)?
+            // A failure names the file.
+            assert "${edit.0}: ${has_snapshot(cached)}" == "${edit.0}: false"
+            let after = build_bundle(cached)?
+            assert "${edit.0}: ${difference(after, build_bundle(plain)?)}" == "${edit.0}: "
+            assert "${edit.0}: ${after.code != before}" == "${edit.0}: ${edit.2}"
+        }
+        for gone in ["shared.ios.js", "pages/new.js", "node_modules/ui/node_modules/dep/index.js", "i@2x.png"] {
+            let _ = build_bundle(cached)?
+            assert has_snapshot(cached)
+            std.sys.Fs.remove("$root/$gone")?
+            assert "${gone}: ${has_snapshot(cached)}" == "${gone}: false"
+            assert "${gone}: ${difference(build_bundle(cached)?, build_bundle(plain)?)}" == "${gone}: "
+        }
+        // A link that leads somewhere else has other text behind the same name.
+        std.sys.Fs.symlink("m5.tsx", "$root/m6.ios.tsx")?
+        let _ = build_bundle(cached)?
+        assert has_snapshot(cached)
+        std.sys.Fs.remove("$root/m6.ios.tsx")?
+        std.sys.Fs.symlink("m7.tsx", "$root/m6.ios.tsx")?
+        assert !has_snapshot(cached)
+        // A variable of the environment is no file, but one of the options.
+        let _ = build_bundle(cached)?
+        assert has_snapshot(cached) && !has_snapshot(BuildOptions { env_defines: [("EXPO_PUBLIC_API", "u")], ..cached.clone() })
+        assert !has_snapshot(BuildOptions { platform: "android", ..cached.clone() }) && !has_snapshot(BuildOptions { polyfills: false, ..cached.clone() })
+    }
+}
+
+@timeout(ms: 60000)
+test "a snapshot ends when a link to nothing gets its target, or a broken manifest its text" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put(root, "index.js", "require('./src/foo'); require('./ui/index'); require('kit'); require.context('./pages', true, /\\.js$/); require.context('./node_modules/kit/pages', false, /\\.js$/);\n")?
+        put(root, "src/foo.js", "exports.foo = 'plain';\n")?
+        put(root, "pages/home.js", "exports.page = 'home';\n")?
+        // Each target is in a directory that nothing else looks at, and that exists already.
+        for folder in ["gen", "pages/__tests__", "node_modules/kit/pages/__tests__"] { put(root, "$folder/other.txt", "")? }
+        put(root, "ui/package.json", "{\"name\":\"ui\",")?
+        put(root, "ui/index.js", "exports.ui = 'main';\n")?
+        put(root, "ui/native.js", "exports.ui = 'native';\n")?
+        put(root, "node_modules/kit/index.js", "exports.kit = 'plain';\n")?
+        put(root, "node_modules/kit/pages/one.js", "exports.page = 'one';\n")?
+        std.sys.Fs.symlink("../gen/foo.ios.js", "$root/src/foo.ios.js")?
+        std.sys.Fs.symlink("../../gen/kit.ios.js", "$root/node_modules/kit/index.ios.js")?
+        std.sys.Fs.symlink("__tests__/late.js", "$root/pages/late.js")?
+        std.sys.Fs.symlink("__tests__/two.js", "$root/node_modules/kit/pages/two.js")?
+        let plain = options(root, "index.js")
+        let cached = BuildOptions { cache_dir: .Some("$root/cache"), ..plain.clone() }
+        // A path, its text, and what the bundle has only after it.
+        let steps: Vec<(str, str, str)> = [
+            ("gen/foo.ios.js", "exports.foo = 'linked foo';\n", "'linked foo'"),
+            ("gen/kit.ios.js", "exports.kit = 'linked kit';\n", "'linked kit'"),
+            ("pages/__tests__/late.js", "exports.page = 'linked page';\n", "'linked page'"),
+            ("node_modules/kit/pages/__tests__/two.js", "exports.page = 'linked two';\n", "'linked two'"),
+            ("ui/package.json", "{\"name\":\"ui\",\"react-native\":{\"./index.js\":\"./native.js\"}}", "'native'"),
+        ]
+        for step in steps {
+            let before = build_bundle(cached)?
+            assert "${step.0}: ${has_snapshot(cached)} ${before.code.contains(step.2)}" == "${step.0}: true false"
+            // In place, so that a manifest leaves its directory as it was.
+            write_output("$root/${step.0}", step.1)?
+            assert "${step.0}: ${has_snapshot(cached)}" == "${step.0}: false"
+            let after = build_bundle(cached)?
+            assert "${step.0}: ${after.code.contains(step.2)} ${difference(after, build_bundle(plain)?)}" == "${step.0}: true "
+        }
+        let _ = build_bundle(cached)?
+        assert has_snapshot(cached)
+        std.sys.Fs.remove("$root/pages/__tests__/late.js")?
+        assert !has_snapshot(cached) && difference(build_bundle(cached)?, build_bundle(plain)?) == ""
+    }
+}
+
+test "an output goes through links and into devices, and keeps the mode of a file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        write_output("/dev/null", "text")?
+        let secret = "$root/secret.js"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(secret), .CreateNew, 0o600)?
+        std.sys.Fs.close(move fd)?
+        std.sys.Fs.symlink("secret.js", "$root/link.js")?
+        write_output("$root/link.js", "a long text")?
+        write_output("$root/link.js", "short")?
+        assert std.sys.Fs.read_text(secret)? == "short" && std.sys.Fs.read_link("$root/link.js")? == "secret.js"
+        assert std.sys.Fs.stat(secret)?.mode & 0o777 == 0o600
+        write_output("$root/new/deep/a.js", "new")?
+        assert std.sys.Fs.read_text("$root/new/deep/a.js")? == "new"
+    }
+}
+
+@timeout(ms: 60000)
+test "a file that is written again next to the entry keeps the snapshot, and one that just changed gets none" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put(root, "index.js", "require('./a');")?
+        put(root, "a.js", "1;")?
+        put(root, "out.js", "first")?
+        let opts = BuildOptions { cache_dir: .Some("$root/deep/cache"), ..options(root, "index.js") }
+        let _ = build_bundle(opts)?
+        assert has_snapshot(opts)
+        // It has another inode and time, and so does the directory.
+        put(root, "out.js", "second")?
+        assert has_snapshot(opts)
+        put(root, "other.js", "3;")?
+        assert !has_snapshot(opts)
+
+        let .Some(start) = start_build("$root/deep/cache") else { fail std.sys.io(.Invalid, "start") }
+        assert start.watch(.File, "$root/a.js").is_some() && start.watch(.Absent, "$root/a.js").is_some()
+        put(root, "a.js", "2;")?
+        assert start.watch(.File, "$root/a.js").is_none() && start.watch(.Absent, "$root/a.js").is_none() && start.watch(.Listed, root).is_none()
+        assert start.watch(.Dir, "$root/a.js").is_none() && start.watch(.File, "$root/gone.js").is_none() && start.watch(.Absent, "$root/gone.js").is_some()
+        assert std.sys.Fs.list("$root/deep/cache")?.len() == 2
+    }
+}
+
+test "stored modules only hold for their text, and damaged ones for nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put_watched_app(root)?
+        let plain = BuildOptions { fast_refresh: true, ..options(root, "app.ts") }
+        let cached = BuildOptions { cache_dir: .Some("$root/cache"), ..plain.clone() }
+        let _ = build_bundle(cached)?
+        let disk = bp_bundle.DiskCache { dir: "$root/cache" }
+        let name = modules_name(with_defaults(cached))
+        let .Some(bytes) = disk.get_named(name) else { fail std.sys.io(.NotFound, name) }
+        let .Some(stored) = read_modules(bytes) else { fail std.sys.io(.Invalid, name) }
+        assert stored.len() > 20 && stored.contains("refresh:$root/m1.tsx") && stored.contains("$root/node_modules/ui/lib/one.js")
+        for size in [bytes.len() - 1, bytes.len() / 2, 1, 0] { assert read_modules(bytes.view_of()[..size]).is_none() }
+
+        // Nothing is transformed again, and then one file is.
+        let state = BuildState.new()
+        let again = rebuild_bundle(cached, mut state)?
+        assert !state.unsaved && difference(again, build_bundle(plain)?) == ""
+        put(root, "m1.tsx", "export const f1 = (x: number) => [x];\n")?
+        let edited = BuildState.new()
+        assert difference(rebuild_bundle(cached, mut edited)?, build_bundle(plain)?) == "" && edited.unsaved
+        let fresh = BuildState.new()
+        assert difference(rebuild_bundle(cached, mut fresh)?, build_bundle(plain)?) == "" && !fresh.unsaved
+    }
+}
+
+test "numbers and lines come back from their bytes" {
+    let lines: Vec<i64> = [0, 1, 2, 2, -1, 300, 5, -1, -1, std.i64.MAX, 0, 9000]
+    let numbers: Vec<u64> = [0, 127, 128, 16384, std.u64.MAX]
+    let out = std.bytes.Bytes.new()
+    put_lines(mut out, lines)
+    for n in numbers { put_number(mut out, n) }
+    out.push_u64_le((-5i64).to_u64())
+    let at: u64 = 0
+    assert take_lines(out, mut at) == .Some(lines)
+    for n in numbers { assert take_number(out, mut at) == .Some(n) }
+    assert take_word(out, mut at) == .Some(-5) && at == out.len()
+    assert take_number(out, mut at).is_none() && take_text(out, mut at).is_none()
+    let broken: Vec<Vec<u8>> = [[255, 255, 255, 255, 255, 255, 255, 255, 255, 2], [200, 1, 0], [128]]
+    for damaged in broken {
+        at = 0
+        assert take_text(damaged, mut at).is_none()
+    }
+}
+
+test "without a source map the code is the same" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put_wide_app(root)?
+        for dev in [true, false] {
+            let opts = BuildOptions { dev, minify: !dev, ..options(root, "index.ts") }
+            let with = build_bundle(opts)?
+            let without = build_bundle(BuildOptions { source_map: false, ..opts.clone() })?
+            assert without.source_map.is_empty() && !with.source_map.is_empty()
+            assert without.code == with.code && without.inverse_json == with.inverse_json
+        }
+    }
+}
+
+test "the slots that code reads" {
+    let code = "_dependencyMap[0] _dependencyMap[12] _dependencyMap[03] _dependencyMap[2 _dependencyMap[] _dependencyMap[99999999999999999999] _dependencyMap[5"
+    let read = read_slots(code, 14)
+    for i in 0..14 { assert read[i] == code.contains("_dependencyMap[$i]") }
+}
+
+priv fn edit_of(root: str, path: str) -> bp_watch.FileChange { bp_watch.FileChange { kind: .Modify, path: "$root/$path" } }
+
+@timeout(ms: 60000)
+test "an incremental build gives the bundle of a full one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put_watched_app(root)?
+        put(root, "late.js", "exports.late = require('./later');\n")?
+        put(root, "later.js", "exports.later = 1;\n")?
+        for jsx in [bp_transform.JsxRuntime.Classic, bp_transform.JsxRuntime.Automatic] {
+            put(root, "node_modules/react/package.json", "{\"name\":\"react\"}")?
+            put(root, "node_modules/react/jsx-dev-runtime.js", "exports.jsxDEV = 1;")?
+            put(root, "m3.tsx", "export const f3 = 0;\n")?
+            let opts = BuildOptions { fast_refresh: true, jsx, ..options(root, "app.ts") }
+            // Both see the same edits, so that they number the modules in the same way.
+            let quick = BuildState.new()
+            let full = BuildState.new()
+            let last = rebuild_bundle(opts, mut quick)?
+            assert difference(last, rebuild_bundle(opts, mut full)?) == ""
+            for text in ["export const f3 = (x: number) => x;\n", "import './late';\nexport const f3 = 2;\n", "export const f3 = <a/>;\n",
+                "import './late';\nexport const f3 = require('./src/theme');\n", "export const f3 = require.context('./src', false, /d.*\\.ts$/);\n", "export const f3 = 1;\n"] {
+                put(root, "m3.tsx", text)?
+                let changes: Vec<bp_watch.FileChange> = [edit_of(root, "m3.tsx")]
+                assert quick.edited(changes) is .Some(_)
+                let built = rebuild_bundle_incremental(opts, mut quick, changes)?
+                let want = rebuild_bundle(opts, mut full)?
+                assert "${text}: ${difference(built, want)}" == "${text}: "
+                let before = index_modules(last.modules)
+                let changed = diff_modules(before, built.modules)
+                let wanted = diff_modules(before, want.modules)
+                assert !changed.is_empty() && changed.deleted == wanted.deleted
+                assert bp_bundle.format_rattle_hot_modules(changed.modified, true)? == bp_bundle.format_rattle_hot_modules(wanted.modified, true)?
+                assert bp_bundle.format_rattle_hot_modules(changed.added, true)? == bp_bundle.format_rattle_hot_modules(wanted.added, true)?
+                last = built
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "an incremental build reads only what changed, and everything after any other change" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put_watched_app(root)?
+        let opts = options(root, "app.ts")
+        let state = BuildState.new()
+        assert state.edited([]).is_none()
+        let first = rebuild_bundle(opts, mut state)?
+
+        // The second edit is not reported, so an incremental build cannot know it.
+        put(root, "m1.tsx", "export const f1 = 'one';\n")?
+        put(root, "m2.tsx", "export const f2 = 'two';\n")?
+        let one = rebuild_bundle_incremental(opts, mut state, [edit_of(root, "m1.tsx")])?
+        assert one.code.contains("'one'") && !one.code.contains("'two'")
+        assert diff_modules(index_modules(first.modules), one.modules).modified.len() == 1
+        put(root, "README.md", "text")?
+
+        let others: Vec<bp_watch.FileChange> = [
+            bp_watch.FileChange { kind: .Create, path: "$root/m1.tsx" }, bp_watch.FileChange { kind: .Delete, path: "$root/m1.tsx" },
+            bp_watch.FileChange { kind: .Overflow, path: root.clone() },
+            edit_of(root, "package.json"), edit_of(root, "node_modules/ui/package.json"), edit_of(root, "tsconfig.json"), edit_of(root, ".env"),
+            edit_of(root, ".env.local"), edit_of(root, "i.png"), edit_of(root, "pages/home.js"), edit_of(root, "pages"), edit_of(root, "gone.js"), edit_of(root, "README.md"),
+            edit_of(root, "node_modules/@react-native/js-polyfills/console.js"),
+        ]
+        for change in others {
+            let full = state.edited([edit_of(root, "m1.tsx"), change.clone()]).is_none()
+            assert "${change.path} $full" == "${change.path} true"
+        }
+        let all = rebuild_bundle_incremental(opts, mut state, [bp_watch.FileChange { kind: .Overflow, path: root.clone() }])?
+        assert all.code.contains("'one'") && all.code.contains("'two'")
+
+        put(root, "m5.ios.tsx", "export const f5 = 'shadow';\n")?
+        let shadowed = rebuild_bundle_incremental(opts, mut state, [bp_watch.FileChange { kind: .Create, path: "$root/m5.ios.tsx" }])?
+        assert shadowed.code.contains("'shadow'")
+        std.sys.Fs.remove("$root/m5.ios.tsx")?
+        let back = rebuild_bundle_incremental(opts, mut state, [bp_watch.FileChange { kind: .Delete, path: "$root/m5.ios.tsx" }])?
+        assert !back.code.contains("'shadow'") && back.module_count == all.module_count
+
+        // macOS reports a file that `mv` or `cp -p` puts there as `Modify`.
+        put(root, "m5.ios.tsx", "export const f5 = 'moved';\n")?
+        let moved: Vec<bp_watch.FileChange> = [edit_of(root, "m5.ios.tsx")]
+        assert state.edited(moved).is_none()
+        let switched = rebuild_bundle_incremental(opts, mut state, moved)?
+        assert switched.code.contains("'moved'") && module_named(switched.modules, "m5.ios.tsx").id != 999 && module_named(switched.modules, "m5.tsx").id == 999
+        std.sys.Fs.remove("$root/m5.ios.tsx")?
+        let _ = rebuild_bundle(opts, mut state)?
+
+        // Other options need another build, whatever changed.
+        let prod = rebuild_bundle_incremental(BuildOptions { dev: false, ..opts.clone() }, mut state, [])?
+        assert prod.code == rebuild_bundle(BuildOptions { dev: false, ..opts.clone() }, mut state)?.code && !prod.code.contains("__DEV__ = true")
+
+        // After a failure, the next build looks at everything.
+        let _ = rebuild_bundle(opts, mut state)?
+        put(root, "m1.tsx", "import './nowhere';\n")?
+        assert message_of(try rebuild_bundle_incremental(opts, mut state, [edit_of(root, "m1.tsx")])) == "Cannot resolve './nowhere' from m1.tsx (ios)"
+        put(root, "nowhere.ts", "export {};\n")?
+        assert state.edited([edit_of(root, "m2.tsx")]).is_none()
+        assert rebuild_bundle_incremental(opts, mut state, [edit_of(root, "m2.tsx")])?.code.contains("nowhere.ts")
+    }
+}
+
+test "a module outside of the project turns incremental builds off" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let top = std.sys.Fs.resolve(dir.path())?
+        put(top, "shared/index.js", "exports.x = 'old';")?
+        put(top, "app/index.js", "require('../shared');")?
+        let root = "$top/app"
+        let state = BuildState.new()
+        let _ = rebuild_bundle(options(root, "index.js"), mut state)?
+        put(top, "shared/index.js", "exports.x = 'new';")?
+        assert state.edited([edit_of(root, "index.js")]).is_none()
+        assert rebuild_bundle_incremental(options(root, "index.js"), mut state, [edit_of(root, "index.js")])?.code.contains("'new'")
     }
 }

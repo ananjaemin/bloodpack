@@ -2,10 +2,11 @@
 
 **A React Native bundler written in 100% pure [Blood](https://blood-lang.org).**
 
-- **2.4 MB** single native executable — zero Node.js, zero Babel, zero SWC, zero C/C++ files, zero `unsafe`, zero `extern`
-- **21.6× faster than Metro** on cold React Native 0.89.1 production builds (**184 ms** vs **3,979 ms** on Apple M1 Max)
-- **Full end-to-end React Native 0.89.1 pipeline**: resolver (`tsconfig.json` `paths`/`extends`), TS/Flow/JSX/ESM→CJS transpiler, constant-branch DCE & compactor, `require.context`, React Fast Refresh, Source Map v3 + Hermes map composition, native FSEvents watcher, on-demand multi-platform HTTP/WebSocket HMR server, and diagnostic CLI (`doctor`, `trace`, `cycles`, `impact`)
-- **320 / 320** workspace tests passing in release mode (including real `hermesc` bytecode compilation)
+- **2.3 MB** single native executable (`--opt 3 --lto thin`) — zero Node.js, zero Babel, zero SWC, zero C/C++ files, zero `unsafe`, zero `extern`
+- **76.7 ms** cold one-shot production bundle & **9.3 ms** verified warm cached build on real React Native 0.89.1 (Apple M1 Max, 5-run median) — **55×–76× faster than Metro** and **10×–12× faster than Rattlepack** on cached cold/warm builds
+- **23.6 ms** live HMR edit → WebSocket `/hot` Fast Refresh update on real React Native 0.89.1 (`App.tsx`, native FSEvents + incremental rebuild)
+- **Full end-to-end React Native 0.89.1 pipeline**: resolver (`tsconfig.json` `paths`/`extends`), TS/Flow/JSX/ESM→CJS transpiler, short-circuit boolean DCE & compactor, `require.context`, React Fast Refresh, Source Map v3 + Hermes map composition, verified single-file binary snapshot cache, native FSEvents watcher, on-demand multi-platform HTTP/WebSocket HMR server, and diagnostic CLI (`doctor`, `trace`, `cycles`, `impact`)
+- **339 / 339** workspace tests passing in release mode (including real `hermesc` bytecode compilation)
 
 ---
 
@@ -15,32 +16,33 @@ Measured on **`@react-native-community/template@0.89.1`** (real React Native `0.
 
 ### Build Speed
 
-| Scenario (RN 0.89.1 Prod, `index.js`) | Bloodpack (Pure Blood) | Rattlepack (Node + Rust/SWC) | Metro `0.88.2` | Speedup vs Metro |
+| Scenario (RN 0.89.1 Prod, `index.js`) | Bloodpack (Pure Blood) | Rattlepack (Node + Rust/SWC) | Metro `0.88.2` | Speedup |
 |---|---:|---:|---:|---:|
-| **iOS Cold Prod** *(one-shot, no cache)* | **184 ms** *(299 ms serial)* | — | — | **21.6×** *(vs Metro cold)* |
-| **Android Cold Prod** *(one-shot, no cache)* | **175 ms** *(293 ms serial)* | — | — | **21.2×** *(vs Metro cold)* |
-| **iOS Cold Prod** *(with disk cache write)* | **349 ms** | 683 ms | 3,979 ms | **11.4×** *(2.0× vs Rattlepack)* |
-| **Android Cold Prod** *(with disk cache write)* | **329 ms** | 638 ms | 3,701 ms | **11.3×** *(1.9× vs Rattlepack)* |
-| **iOS Warm Cached Prod** | **137 ms** | 79 ms | 500 ms | **3.6×** |
-| **Android Warm Cached Prod** | **132 ms** | 76 ms | 478 ms | **3.6×** |
-| **Live HMR Edit → WS `/hot` update** (`App.tsx`) | **148 ms** | — | — | Native FSEvents + WS |
+| **iOS Cold Prod** *(one-shot, no cache)* | **76.7 ms** *(184.6 ms serial)* | — | — | **62×** vs Metro cold |
+| **Android Cold Prod** *(one-shot, no cache)* | **92.9 ms** *(184.3 ms serial)* | — | — | **60×** vs Metro cold |
+| **iOS Cold Prod** *(with disk cache write)* | **86.2 ms** | 947.0 ms | 4,774.5 ms | **55×** vs Metro · **11.0×** vs Rattlepack |
+| **Android Cold Prod** *(with disk cache write)* | **89.4 ms** | 1,137.7 ms | 5,544.0 ms | **62×** vs Metro · **12.7×** vs Rattlepack |
+| **iOS Warm Cached Prod** | **9.3 ms** | 96.8 ms | 709.5 ms | **76×** vs Metro · **10.4×** vs Rattlepack |
+| **Android Warm Cached Prod** | **12.6 ms** | 109.5 ms | 637.4 ms | **51×** vs Metro · **8.7×** vs Rattlepack |
+| **1-File Edit Cached Rebuild** (`App.tsx`) | **52.7 ms** (iOS) / **51.3 ms** (Android) | — | — | Packed binary module cache |
+| **Live HMR Edit → WS `/hot` update** (`App.tsx`) | **23.6 ms** | — | — | Native FSEvents + incremental rebuild |
 
 ### Binary & Output Footprint
 
 | Metric (iOS / Android) | Bloodpack | Rattlepack | Metro `0.88.2` |
 |---|---:|---:|---:|
-| **Runtime Binary** | **2.4 MB** *(0 runtime deps)* | Node.js + SWC + Rust addon | Node.js + Babel + Metro |
-| **Prod JS Size** | 2.06 MB / 2.07 MB | 727 KB / 731 KB | 812 KB / 816 KB |
-| **Prod JS (gzip-9)** | 405 KB / 406 KB | 210 KB / 212 KB | 206 KB / 207 KB |
-| **Hermes `.hbc` Bytecode** | 1.36 MB / 1.36 MB | 879 KB / 882 KB | 922 KB / 924 KB |
+| **Runtime Binary** | **2.3 MB** *(0 runtime deps)* | Node.js + SWC + Rust addon | Node.js + Babel + Metro |
+| **Prod JS Size** | 1.43 MB / 1.44 MB | 727 KB / 731 KB | 812 KB / 816 KB |
+| **Prod JS (gzip-9)** | 274 KB / 275 KB | 210 KB / 212 KB | 206 KB / 207 KB |
+| **Hermes `.hbc` Bytecode** | **970 KB / 974 KB** | 879 KB / 882 KB | 922 KB / 924 KB |
 | **Runtime `AppRegistry` (`HelloWorld`)** | **PASS** | PASS | PASS |
 
-> **Honest note on output size:** Bloodpack's pure-Blood minifier currently performs whitespace/comment compaction, constant-branch dead-code elimination (`__DEV__`, `Platform.OS`, `process.env.NODE_ENV`), and dead-branch dependency pruning (cutting RN 0.89.1 dev bundles from 4.69 MB / 607 modules down to 2.06 MB / 573 modules), but does **not** yet perform AST identifier mangling like Terser or SWC. Adding local identifier mangling is next on the roadmap.
+> **Honest note on output size:** Bloodpack's pure-Blood minifier performs whitespace/comment compaction, short-circuit boolean & constant-branch DCE (`__DEV__`, `Platform.OS`, `process.env.NODE_ENV`), and dead-branch dependency pruning (shrinking RN 0.89.1 dev bundles from 4.69 MB / 607 modules down to 1.43 MB / 512 modules, and Hermes `.hbc` to 970 KB — within 5% of Metro's 922 KB), but does **not** yet perform AST identifier mangling like Terser or SWC. Adding local identifier mangling is next on the roadmap.
 
 Reproduce on your own machine with [`bench/rn89.mjs`](bench/rn89.mjs):
 
 ```sh
-blood build app --release -o ./bloodpack
+blood build app --release --opt 3 --lto thin -o ./bloodpack
 node bench/rn89.mjs --bin ./bloodpack --runs 5
 ```
 
@@ -98,12 +100,12 @@ Requires the [Blood](https://blood-lang.org) toolchain (`v0.0.23+`):
 # macOS: ensure SDKROOT is set
 export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 
-# Typecheck and test the full workspace (320 tests)
+# Typecheck and test the full workspace (339 tests)
 blood check
 blood test --release
 
-# Build the standalone ~2.4 MB native binary
-blood build app --release -o ./bloodpack
+# Build the standalone ~2.3 MB native binary
+blood build app --release --opt 3 --lto thin -o ./bloodpack
 ```
 
 ### Bundle a React Native App

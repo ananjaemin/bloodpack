@@ -420,8 +420,134 @@ test "the cache returns what it stored and nothing damaged" {
     }
 }
 
+test "a named entry comes back whole or not at all" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("bp-named")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache = DiskCache { dir: dir.join("deep/cache")? }
+        let data: Vec<u8> = b"\x00\xffsnapshot"
+        assert cache.get_named("build") is .None
+        cache.put_named("build", "older")?
+        cache.put_named("build", data)?
+        assert cache.get_named("build") == .Some(data.clone())
+        assert cache.get_named("other") is .None
+        cache.put_named("empty", "")?
+        assert cache.get_named("empty") == .Some([])
+
+        assert std.sys.Fs.list(cache.dir)?.len() == 2
+        assert (std.sys.Fs.stat(cache.dir)?.mode & 0o777) == 0o700
+        let path = std.path.join(cache.dir, "build.bin")
+        assert (std.sys.Fs.stat(path)?.mode & 0o777) == 0o600
+
+        let good = std.sys.Fs.read(path)?
+        assert good.len() == 32 + data.len()
+        assert good.slice(0, 32) == std.crypto.sha256(data).to_vec()
+        for at in 0..good.len() {
+            let bad = good.clone()
+            bad[at] = bad[at] ^ 1
+            std.sys.Fs.write_atomic(path, bad)?
+            assert cache.get_named("build") is .None
+            std.sys.Fs.write_atomic(path, good.slice(0, at))?
+            assert cache.get_named("build") is .None
+        }
+
+        // A valid entry that only a path out of the directory, or into it, would reach.
+        std.sys.Fs.write(path, good)?
+        std.sys.Fs.write(std.path.join(cache.dir, "../outside.bin"), good)?
+        for name in ["../outside", "..", "a/b", "/build", "./build", "a\\b", "a..b", "build\0"] {
+            assert cache.get_named(name) is .None
+            assert error_kind(try cache.put_named(name, "x")) != "ok"
+        }
+        assert std.sys.Fs.read(std.path.join(cache.dir, "../outside.bin"))? == good
+        assert std.sys.Fs.list(cache.dir)?.len() == 2
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Assembly
+
+/// The IDs of `modules` in the order of the bundle.
+priv fn ordered_ids(modules: Vec<BundleModule>, entry_id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for place in bundle_order(modules, places(modules), entry_id) { out.push(modules[place].id) }
+    out
+}
+
+test "the order is depth first in import order, and then what nothing reaches" {
+    let modules: Vec<BundleModule> = [
+        module_of(9, "lost.js", "", [3]),
+        module_of(3, "d.js", "", [1]),
+        module_of(2, "c.js", "", [3, 4]),
+        module_of(8, "lost2.js", "", [9]),
+        module_of(1, "b.js", "", [1, 3, 0]),
+        module_of(4, "e.js", "", []),
+        module_of(0, "index.js", "", [99, 1, 2, 1]),
+    ]
+    // 0 -> 1 -> 3 goes back to 1, and only then come 2 and 4.
+    assert ordered_ids(modules, 0) == [0, 1, 3, 2, 4, 9, 8]
+    assert ordered_ids(modules, 2) == [2, 3, 1, 0, 4, 9, 8]
+    assert ordered_ids(modules, 77) == [9, 3, 2, 8, 1, 4, 0]
+    assert ordered_ids([], 0) == []
+    // The first module with an ID is the one that imports reach.
+    let twice: Vec<BundleModule> = [module_of(1, "a.js", "", []), module_of(0, "index.js", "", [1]), module_of(1, "again.js", "", [])]
+    assert bundle_order(twice, places(twice), 0) == [1, 0, 2]
+}
+
+test "the order is that of the graph analysis" {
+    // A fixed multiplicative generator, so that every run has the same graphs.
+    let seed: u64 = 7
+    for round in 0u64..300 {
+        let count = 1 + round % 12
+        let modules: Vec<BundleModule> = []
+        let edges: str = ""
+        for id in 0..count {
+            seed = (seed * 48271) % 2147483647
+            let deps: Vec<u64> = []
+            edges.push("$id\t\n")
+            for _ in 0..seed % 4 {
+                seed = (seed * 48271) % 2147483647
+                deps.push(seed % count)
+                edges.push("$id\t${seed % count}\n")
+            }
+            modules.push(module_of(id, "m.js", "", move deps))
+        }
+        let report = bp_graph.analyze_text(edges, []) ?? "none"
+        let got = ordered_ids(modules, 0)
+        let reached: str = "{\"order\":["
+        for i in 0..got.len() {
+            let next = if i == 0 { "${got[i]}" } else { ", ${got[i]}" }
+            if !report.starts_with("$reached$next,") && !report.starts_with("$reached$next]") { break }
+            reached.push(next)
+        }
+        assert report.starts_with("$reached],")
+    }
+}
+
+test "a bundle without spans or importers has the same code" {
+    let modules: Vec<BundleModule> = [
+        module_of(1, "b\u{2028}\"é.js", "ends with cr\r", [0]),
+        module_of(0, "index.js", "one\r\ntwo\u{2029}", [1, 9007199254740991]),
+    ]
+    for dev in [true, false] {
+        let full = assemble_bundle(modules, 0, BundleOptions { dev, source_map_url: .Some("m"), polyfills: ["p\r"], run_before_entry: [1] })?
+        let opts = BundleOptions { dev, source_map_url: .Some("m"), polyfills: ["p\r"], run_before_entry: [1], need_spans: false, need_inverse: false }
+        let lean = assemble_bundle(modules, 0, opts)?
+        assert lean.code == full.code && lean.spans.is_empty() && lean.inverse_json == "" && lean.prelude_lines == 0
+        assert full.spans.len() == 2 && !full.inverse_json.is_empty()
+        // Each span is what `wrap_module` gives for the module alone.
+        let line = full.prelude_lines
+        for i in 0..2 {
+            let wrapped = wrap_module(modules[1 - i], dev)?
+            assert full.code.contains(wrapped)
+            assert full.spans[i].start_line == line && full.spans[i].line_count == count_line_ends(wrapped) + 1
+            line += full.spans[i].line_count
+        }
+        let no_spans = assemble_bundle(modules, 0, BundleOptions { dev, need_spans: false })?
+        assert no_spans.spans.is_empty() && no_spans.inverse_json == full.inverse_json
+        let no_inverse = assemble_bundle(modules, 0, BundleOptions { dev, need_inverse: false })?
+        assert no_inverse.spans.len() == 2 && no_inverse.inverse_json == ""
+    }
+}
 
 test "the code of a module starts on the line after its wrapper" {
     let m = module_of(7, "src/a\"b.js", "  first;\nlast; // comment", [3, 9])
