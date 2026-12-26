@@ -3,6 +3,13 @@
 </p>
 
 <p align="center">
+  <strong>English</strong> ·
+  <a href="README.ko.md">한국어</a> ·
+  <a href="README.zh-CN.md">简体中文</a> ·
+  <a href="README.ja.md">日本語</a>
+</p>
+
+<p align="center">
   <strong>A standalone React Native bundler written in 100% pure <a href="https://blood-lang.org">Blood</a>.</strong><br/>
   No Node.js. No Babel. No SWC. No C/C++. No <code>unsafe</code>. No <code>extern</code>. Just one <strong>2.4 MB</strong> native binary.
 </p>
@@ -18,6 +25,7 @@
 
 <p align="center">
   <a href="#benchmarks">Benchmarks</a> •
+  <a href="#ecosystem-showdown-7-react-native-bundlers">7-Bundler Showdown</a> •
   <a href="#why-pure-blood">Why Pure Blood</a> •
   <a href="#architecture">Architecture</a> •
   <a href="#quick-start">Quick Start</a> •
@@ -31,7 +39,7 @@
 
 | | |
 |---|---|
-| **Blazing Cold & Warm Builds** | **68.4 ms** no-cache cold & **7.5 ms** warm on RN 0.89.1 HelloWorld · **108 ms** cold / **8.9 ms** warm on Facebook RNTester · **162 ms** cold / **12.0 ms** warm on Expo 58 + Expo Router (**31×–114× faster than Metro**, **7.5×–29× faster than Rattlepack**) |
+| **Blazing Cold & Warm Builds** | **68.4 ms** no-cache cold & **7.5 ms** warm on RN 0.89.1 HelloWorld · **108 ms** cold / **8.9 ms** warm on Facebook RNTester · **162 ms** cold / **12.0 ms** warm on Expo 58 + Expo Router (**31×–114× faster than Metro**, **5.5×–7.5× cold / 45×–63× warm vs Rollipop (Rolldown)**, **15×–20× cold vs Re.Pack (Rspack + SWC)**) |
 | **Live Fast Refresh Server** | On-demand multi-platform HTTP/1.1 + RFC 6455 WebSocket `/hot` (`HMRClient`) + `/symbolicate` with **36.1 ms** median edit → update latency over native macOS `FSEvents` |
 | **Full RN & Expo Pipeline** | Resolver (`tsconfig.json` `paths`/`extends`, density-only `@2x`/`@3x` assets, `try/catch` optional `require`), TS/Flow/JSX/ESM→CJS transpiler, short-circuit DCE, pure-Blood local identifier mangler, `require.context`, Source Map v3 + Hermes `.hbc` composition |
 | **Verified on Real Apps** | **366 / 366** workspace release tests (including real `hermesc`) + **12 / 12** unmodified real-app bundles (`HelloWorld`, `RNTesterApp`, Expo 58 `main`, iOS & Android, prod & dev) verified with `hermesc` and Node VM `AppRegistry` registration |
@@ -44,7 +52,7 @@
   <img src="docs/assets/benchmarks.svg" alt="Bloodpack vs Rattlepack vs Metro — 3 Real Unmodified Apps (iOS, 5-run Median)" width="100%" />
 </p>
 
-Measured on **Apple M1 Max (10-core, macOS arm64)**, Node `v24.22.1`, Metro `0.88.2`, real `hermesc -O -g0 -emit-binary`. Every number is a **5-run sequential median** with zero competing load. Every bundle from every tool compiled cleanly with `hermesc` (exit 0), and all 12 Bloodpack prod/dev bundles passed Node VM runtime `AppRegistry` registration with zero fatal errors.
+Measured on **Apple M1 Max (10-core, macOS arm64)**, Node `v24.22.1`, Metro `0.88.2`, real `hermesc -O -g0 -emit-binary`. Every number below is a **5-run sequential median** with zero competing load. Every bundle from every tool compiled cleanly with `hermesc` (exit 0), and all 12 Bloodpack prod/dev bundles passed Node VM runtime `AppRegistry` registration with zero fatal errors.
 
 ### 1. HelloWorld (`@react-native-community/template@0.89.1`, ~512 prod modules)
 
@@ -80,12 +88,34 @@ Measured on **Apple M1 Max (10-core, macOS arm64)**, Node `v24.22.1`, Metro `0.8
 | **Prod JS / gzip-9** (iOS) | **3.17 MB / 627 KB** | 2.23 MB / 604 KB | 2.46 MB / 573 KB | Routes (`_layout`, `explore`, `index`) via `require.context` |
 | **Hermes `.hbc`** (iOS / Android) | **2.58 / 2.79 MB** | 2.84 / 3.03 MB | 2.99 / 3.19 MB | **13%–14% smaller `.hbc` than Metro** · **8%–9% smaller than Rattlepack** |
 
+---
+
+### Ecosystem Showdown: 7 React Native Bundlers
+
+Head-to-head comparison against the fastest & most widely used React Native bundlers in today's ecosystem on the same **`@react-native-community/template@0.89.1`** app (5-run Latin-square rotated interleaved medians, iOS / Android prod, Apple M1 Max). Every single bundler passed `hermesc -O -g0` and Node VM `AppRegistry` (`HelloWorld`) verification.
+
+| Bundler | Engine | Cold *(no cache)* | Cold *(cached)* | Warm *(cached)* | JS / gzip (iOS) | Hermes `.hbc` (iOS) | Bloodpack Speedup *(Cold / Warm)* |
+|---|---|---:|---:|---:|---:|---:|---|
+| **Bloodpack** | **100% Pure Blood** | **95.9 / 79.8 ms** | **114.6 / 86.9 ms** | **11.9 / 7.9 ms** | 1.27 MB / 257 KB | **970 KB** | **baseline (1×)** |
+| **Rollipop `1.0.0-beta.6`** | Rust (**Rolldown**) | 597.3 / 606.9 ms | 634.4 / 652.2 ms | 538.4 / 501.1 ms | 716 KB / 193 KB | 912 KB | **5.5×–7.5×** cold · **45×–63×** warm |
+| **Rattlepack `0.8.0-alpha.0`** | Node + Rust/SWC | — | 769.2 / 739.1 ms | 104.0 / 90.1 ms | 727 KB / 210 KB | 879 KB | **6.7×–8.5×** cold · **8.7×–11.4×** warm |
+| **Re.Pack `5.5.1` *(SWC minifier)*** | Rust (**Rspack `2.3.7`** + SWC) | 1,795.4 / 1,778.6 ms | 1,747.6 / 1,765.2 ms | 538.6 / 497.3 ms | 878 KB / 225 KB | 1,019 KB | **15×–20×** cold · **45×–63×** warm |
+| **`react-native-esbuild` `0.6.0`** *(patched)* | Go (**esbuild `0.28.2`**) | 2,084.2 / 1,725.5 ms | — | — | 707 KB / 207 KB | 1,032 KB | **22×** no-cache cold |
+| **Metro `0.88.2`** | Node + Babel (RN default) | — | 3,796.6 / 3,423.4 ms | 756.8 / 666.4 ms | 1.73 MB / 295 KB | 934 KB | **33×–39×** cold · **64×–84×** warm |
+| **Re.Pack `5.5.1` *(default Terser)*** | Rust (**Rspack `2.3.7`** + Terser) | 3,930.2 / 3,717.8 ms | 4,382.4 / 3,712.7 ms | 2,637.0 / 2,622.6 ms | 885 KB / 226 KB | 1,026 KB | **38×–43×** cold · **222×–332×** warm |
+
+> Bloodpack's Hermes `.hbc` (**970 KB**) is smaller than both **Re.Pack + Rspack** (1,019–1,026 KB) and **`react-native-esbuild`** (1,032 KB), while running **5.5×–7.5× faster cold** and **45×–63× faster warm** than Rust Rolldown-based **Rollipop**.
+
 <details>
 <summary><strong>Methodology & Honest Notes</strong></summary>
 
-- All Bloodpack and Rattlepack Expo 58 runs use standalone JS/TS/Flow transforms without custom Babel plugins (`react-native-reanimated` worklets require Babel on device; see *Current Limits*).
-- `expo export:embed` also generates Expo Router's static route manifest alongside Metro, which adds to its cold time.
-- Bloodpack's pure-Blood minifier combines whitespace/comment compaction, short-circuit boolean & constant-branch DCE (`__DEV__`, `Platform.OS`, `process.env.NODE_ENV`), dead-branch dependency pruning, and conservative module-level local identifier mangling (~11% JS reduction at ~3 ms overhead). Because Hermes bytecode already strips local variable names, `.hbc` size is driven primarily by dead-code elimination rather than identifier length.
+- **3-App benchmarks (sections 1–3)** ran sequentially on an idle M1 Max (`68.4 ms` Bloodpack no-cache / `7.5 ms` warm). **The 7-bundler showdown** ran in a 5-round Latin-square rotated loop under concurrent machine load (`loadavg ~30–36`), so all 7 bundlers experienced identical contention and relative ratios are apples-to-apples.
+- **CLI invocation**: Bloodpack and Rattlepack run directly; Rollipop runs its own CLI; Metro, Re.Pack, and `react-native-esbuild` run through the React Native CLI. No source maps, asset copy, or Hermes compilation were included inside timed build intervals.
+- **Tool-specific notes**:
+  - `react-native-esbuild@0.6.0` fails out of the box on RN 0.89.1 (`rn-get-polyfills`, `@react-native/assets-registry`, and modern Flow syntax); our benchmark patched those shims and replaced its Flow loader with `flow-parser` so it could build and pass `hermesc` + `HelloWorld` registration. It does not expose a persistent disk cache mode.
+  - `@callstack/repack@5.5.1` + `@rspack/core@2.3.7` was tested both with its default Terser minifier and tuned with Rspack's native SWC minifier (`enablePackageExports: true`, `ajv@8`), using a test double for its native `ScriptManager` TurboModule during Node VM registration verification.
+  - All Bloodpack and Rattlepack Expo 58 runs use standalone JS/TS/Flow transforms without custom Babel plugins (`react-native-reanimated` worklets require Babel on device; see *Current Limits*). `expo export:embed` also generates Expo Router's static route manifest alongside Metro.
+- **Output size**: Bloodpack's pure-Blood minifier combines whitespace/comment compaction, short-circuit boolean & constant-branch DCE (`__DEV__`, `Platform.OS`, `process.env.NODE_ENV`), dead-branch dependency pruning, and conservative module-level local identifier mangling (~11% JS reduction at ~3 ms overhead). Because Hermes bytecode already strips local variable names, `.hbc` size is driven primarily by dead-code elimination rather than identifier length.
 - Reproduce HelloWorld benchmarks locally with [`bench/rn89.mjs`](bench/rn89.mjs):
   ```sh
   blood build app --release --opt 3 --lto thin -o ./bloodpack
