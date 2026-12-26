@@ -1,0 +1,117 @@
+namespace bp_extract
+
+@derive(Copy, Eq)
+pub enum EdgeMode { Import, Require }
+pub struct DepEdge {
+    pub request: str, pub mode: EdgeMode, pub is_async: bool, pub weak: bool,
+    pub start: u64, pub line: u64, pub column: u64
+}
+@derive(std.Json)
+pub struct ComputedCall { pub kind: str, pub problem: Option<str>, pub line: u64, pub column: u64 }
+@derive(std.Json)
+pub struct RequireContext {
+    pub directory: str, pub recursive: bool, pub pattern: str, pub flags: str,
+    pub mode: str, pub start: u64, pub end: u64
+}
+pub struct ExtractResult {
+    pub edges: Vec<DepEdge>, pub computed: Vec<ComputedCall>, pub contexts: Vec<RequireContext>
+}
+priv fn add(mut result: ExtractResult,t: Vec<Token>,r: Span,mode: EdgeMode,dynamic: bool,weak: bool) -> bool {
+    let .Some(request) = literal(t,r) else { return false }
+    let i = r.a
+    result.edges.push(DepEdge {request: move request,mode,is_async:dynamic,weak,start:t[i].start,line:t[i].line,column:t[i].column})
+    true
+}
+priv fn module_decl(mut result: ExtractResult,t: Vec<Token>,i: u64) {
+    if type_decl(t,i) { return }
+    let j = i+1
+    if t[i].raw == "import" && t[i+2].raw == "=" && t[i+3].raw == "require" {
+        let _ = add(mut result,t,Span {a:i+5,b:i+6},.Require,false,false)
+        return
+    }
+    if t[j].raw != "{" && t[j].raw != "*" && word(byte(t[j].raw,0)) {
+        j += 1
+        if t[j].raw == "," { j += 1 }
+    }
+    if t[j].raw == "{" {
+        let specs = parts(t,j+1,t[j].pair)
+        let only = j == i+1 && !specs.is_empty()
+        for r in specs { if !type_spec(t,r) { only = false } }
+        if only { return }
+        j = t[j].pair+1
+    } else if t[j].raw == "*" {
+        j += 1
+        if t[j].raw == "as" { j += 2 }
+    }
+    if t[j].raw == "from" { j += 1 }
+    else if j != i+1 || t[i].raw != "import" { return }
+    let _ = add(mut result,t,Span {a:j,b:j+1},.Import,false,false)
+}
+priv fn type_import(t: Vec<Token>,i: u64) -> bool {
+    if i < 3 || t[i-1].raw != ":" { return false }
+    let p = t[i-3].raw.clone()
+    p == "const" || p == "let" || p == "var" || p == "(" ||
+        p == "," && t[t[i].parent].raw == "("
+}
+priv fn lower(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        out.push(std.text.from_scalar(if c >= 65 && c <= 90 { c+32 } else { c }))
+    }
+    out
+}
+pub fn extract(source: str, filename: str) -> ExtractResult {
+    let result = ExtractResult {edges:[],computed:[],contexts:[]}
+    let name = lower(filename)
+    if name.ends_with(".json") { return move result }
+    let t = lex(source,!name.ends_with("ts"))
+    let hidden = shadows(t)
+    let alias = false
+    for i in 1..t.len()-8 {
+        if t[i].line != t[i-1].line || t[i].raw == ";" || t[i].raw == "{" || t[i].raw == "}" { alias = false }
+        if t[i].raw == "type" && t[i+2].raw == "=" { alias = true }
+        if t[i-1].raw == "." || t[i-1].raw == "#" { continue }
+        let imp = t[i].raw == "import"
+        if t[i].raw == "export" || imp && t[i+1].raw != "(" {
+            module_decl(mut result,t,i)
+            continue
+        }
+        if !imp && (t[i].raw != "require" || hidden[i] || t[i-1].raw == "new") { continue }
+        if !imp && t[i-1].raw == "=" && ((i >= 3 && t[i-3].raw == "import") ||
+            (i >= 4 && t[i-4].raw == "import" && t[i-3].raw == "type")) { continue }
+        if imp && (alias || type_import(t,i)) { continue }
+        let member = t[i+1].raw == "."
+        let j = if member { i+3 } else { i+1 }
+        if t[j].raw != "(" || t[j].pair <= j || t[t[j].pair+1].raw == "{" && t[i-1].raw != "extends" { continue }
+        let args = parts(t,j+1,t[j].pair)
+        let weak = member && t[i+2].raw == "resolveWeak"
+        let kind = if imp { "import()" } else if member { "require.${t[i+2].raw}" } else { "require()" }
+        let problem: Option<str> = .None
+        if kind == "require.context" {
+            let ctx = RequireContext {directory:"",recursive:true,pattern:".*",flags:"",mode:"sync",start:t[i].start,end:t[t[j].pair].end}
+            problem = context(t,args,mut ctx)
+            if problem.is_none() {
+                result.contexts.push(move ctx)
+                continue
+            }
+        } else if !member || weak {
+            let mode: EdgeMode = if imp { .Import } else { .Require }
+            if (args.len() == 1 || imp && !args.is_empty()) && add(mut result,t,args[0],mode,imp,weak) { continue }
+        } else if kind != "require.unstable_importMaybeSync" { continue }
+        result.computed.push(ComputedCall {kind:move kind,problem:move problem,line:t[i].line,column:t[i].column})
+    }
+    move result
+}
+pub fn extract_json(source: str, filename: str) -> str {
+    let r = extract(source,filename)
+    let out = r#"{"edges":["#
+    let first = true
+    for e in r.edges {
+        if !first { out.push(",") }
+        first = false
+        let mode = if e.mode == .Import { "import" } else { "require" }
+        out.push("{\"request\":${std.json.encode(e.request)},\"mode\":\"$mode\",\"async\":${e.is_async},\"weak\":${e.weak},\"start\":${e.start},\"line\":${e.line},\"column\":${e.column}}")
+    }
+    out.push("],\"computed\":${std.json.encode(r.computed)},\"contexts\":${std.json.encode(r.contexts)}}")
+    out
+}

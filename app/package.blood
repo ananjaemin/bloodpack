@@ -1,8 +1,12 @@
 Package {
     name: "bloodpack"
     entry: "bloodpack.main"
+    ffi: Ffi {}
     deps: [
-        Dep { name: "bp_graph" }
-        Dep { name: "bp_resolver" }
+        Dep { name: "bp_graph", caps: [] }
+        Dep { name: "bp_resolver", caps: [.Fs] }
+        Dep { name: "bp_extract", caps: [] }
+        Dep { name: "bp_watch", caps: [.Clock, .Env, .Fs, .Net], allow_ffi: true }
+        Dep { name: "bp_hmr", caps: [.Clock, .Fs, .Net, .Random] }
     ]
 }

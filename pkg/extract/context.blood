@@ -1,0 +1,57 @@
+namespace bp_extract
+
+priv fn omitted(t: Vec<Token>,r: Span) -> bool {
+    t[r.a].raw == "void" || r.b == r.a+1 && t[r.a].raw == "undefined"
+}
+priv fn filter_pattern(t: Vec<Token>,r: Span,mut ctx: RequireContext) -> bool {
+    let i = r.a
+    let s = t[i].raw.clone()
+    if s.starts_with("/") && s.len() >= 2 && r.b == i+1 {
+        let j = s.len()-1
+        while j > 0 && s.byte(j) != 47 { j -= 1 }
+        if j == 0 { return false }
+        ctx.pattern = s[1..j].clone()
+        ctx.flags = s[j+1..s.len()].clone()
+        return true
+    }
+    if s != "new" || t[i+1].raw != "RegExp" || t[i+2].raw != "(" || t[i+2].pair+1 != r.b { return false }
+    let args = parts(t,i+3,r.b-1)
+    if args.is_empty() { return false }
+    let .Some(p) = literal(t,args[0]) else { return false }
+    ctx.pattern = move p
+    if args.len() > 1 {
+        let .Some(f) = literal(t,args[1]) else { return false }
+        ctx.flags = move f
+    }
+    true
+}
+priv fn context(t: Vec<Token>,args: Vec<Span>,mut ctx: RequireContext) -> Option<str> {
+    let dir: Option<str> = if args.is_empty() { .None } else { literal(t,args[0]) }
+    let .Some(d) = dir else {
+        return .Some("require.context needs one directory that is known at build time, such as require.context(\"./files\")")
+    }
+    ctx.directory = move d
+    if args.len() > 1 && !omitted(t,args[1]) {
+        let r = args[1]
+        let i = r.a
+        let msg = "require.context needs true or false as its second argument"
+        if r.b == i+1 && (t[i].raw == "true" || t[i].raw == "false") { ctx.recursive = t[i].raw == "true" }
+        else if r.b == i+2 && t[i].raw == "!" {
+            let n = std.num.parse_f64(t[i+1].raw) ?? -1.0
+            if n < 0.0 { return .Some(move msg) }
+            ctx.recursive = n == 0.0
+        } else { return .Some(move msg) }
+    }
+    if args.len() > 2 && !omitted(t,args[2]) && !filter_pattern(t,args[2],mut ctx) {
+        return .Some("require.context needs a regular expression literal as its third argument")
+    }
+    if args.len() > 3 && !omitted(t,args[3]) {
+        let m = literal(t,args[3]) ?? ""
+        if m != "sync" && m != "eager" && m != "lazy" && m != "lazy-once" {
+            return .Some("require.context needs one of sync, eager, lazy, lazy-once as its fourth argument")
+        }
+        ctx.mode = move m
+    }
+    if args.len() > 4 { return .Some("require.context takes four arguments at most") }
+    .None
+}

@@ -1,0 +1,157 @@
+/// The server side of RFC 6455: the handshake and frames.
+namespace bp_hmr
+
+const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/// The `Sec-WebSocket-Accept` value for a client's key.
+pub fn ws_accept_key(client_key: str) -> str {
+    let joined: str = client_key.clone()
+    joined.push(WS_GUID)
+    let digest = std.crypto.sha1(joined)
+    std.enc.base64_str(digest, .Standard)
+}
+
+/// The `101` answer that switches a connection to WebSocket.
+pub fn encode_upgrade_response(accept_key: str) -> Vec<u8> {
+    std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept_key\r\n\r\n")
+}
+
+@derive(Copy, Eq)
+pub enum WsOpcode {
+    Continuation
+    Text
+    Binary
+    Close
+    Ping
+    Pong
+}
+
+pub struct WsFrame {
+    pub fin: bool
+    pub opcode: WsOpcode
+    pub payload: Vec<u8>
+}
+
+/// What the start of a receive buffer holds.
+pub enum DecodeFrameResult {
+    /// The frame has not fully arrived.
+    Incomplete
+    /// A whole frame, unmasked, which used the first `consumed` bytes.
+    Frame { frame: WsFrame, consumed: u64 }
+    /// The connection must close with this status.
+    Invalid { code: u16 }
+}
+
+priv fn opcode_of(bits: u8) -> Option<WsOpcode> {
+    if bits == 0 { return .Some(.Continuation) }
+    if bits == 1 { return .Some(.Text) }
+    if bits == 2 { return .Some(.Binary) }
+    if bits == 8 { return .Some(.Close) }
+    if bits == 9 { return .Some(.Ping) }
+    if bits == 10 { return .Some(.Pong) }
+    .None
+}
+
+priv fn opcode_bits(opcode: WsOpcode) -> u8 {
+    match opcode {
+        .Continuation => 0,
+        .Text => 1,
+        .Binary => 2,
+        .Close => 8,
+        .Ping => 9,
+        .Pong => 10,
+    }
+}
+
+/// Reads one client frame. A client must mask it (1002), and its payload may not pass
+/// `max_payload` (1009). A control frame is whole and holds at most 125 bytes.
+pub fn decode_client_frame(buf: [u8], max_payload: u64) -> DecodeFrameResult {
+    if buf.len() < 2 { return .Incomplete }
+    let first = buf[0]
+    let second = buf[1]
+    let fin = first & 128 != 0
+    let .Some(opcode) = opcode_of(first & 15) else { return .Invalid { code: 1002 } }
+    if first & 112 != 0 || second & 128 == 0 { return .Invalid { code: 1002 } }
+    let short = second & 127
+    let control = first & 8 != 0
+    if control && (!fin || short > 125) { return .Invalid { code: 1002 } }
+    let at: u64 = 2
+    let length = short.to_u64()
+    if short >= 126 {
+        let width: u64 = if short == 126 { 2 } else { 8 }
+        if buf.len() < at + width { return .Incomplete }
+        if width == 8 && buf[at] & 128 != 0 { return .Invalid { code: 1002 } }
+        length = 0
+        for i in 0..width { length = length * 256 + buf[at + i].to_u64() }
+        at += width
+    }
+    if length > max_payload { return .Invalid { code: 1009 } }
+    if buf.len() < at + 4 || buf.len() - at - 4 < length { return .Incomplete }
+    let body = at + 4
+    let payload: Vec<u8> = Vec.with_capacity(length)
+    for i in 0..length { payload.push(buf[body + i] ^ buf[at + (i & 3)]) }
+    .Frame { frame: WsFrame { fin, opcode, payload }, consumed: body + length }
+}
+
+/// The fragmented message that a client is sending, if any (RFC 6455, section 5.4).
+pub struct WsMessage {
+    priv in_fragment: bool = false
+    priv frag_opcode: WsOpcode = .Text
+    priv frag_buf: Vec<u8> = []
+}
+
+/// What a data frame did to the message it belongs to.
+pub enum MessageResult {
+    /// More fragments follow.
+    Partial
+    Message { opcode: WsOpcode, payload: Vec<u8> }
+    /// The connection must close with this status.
+    Invalid { code: u16 }
+}
+
+/// Adds a text, binary or continuation frame. The caller handles control frames, which may come
+/// between fragments. A message holds at most `max_message` bytes (1009).
+pub fn WsMessage.add(mut m: WsMessage, move frame: WsFrame, max_message: u64) -> MessageResult {
+    if (frame.opcode == .Continuation) != m.in_fragment { return .Invalid { code: 1002 } }
+    if frame.payload.len() > max_message || m.frag_buf.len() > max_message - frame.payload.len() {
+        return .Invalid { code: 1009 }
+    }
+    if !m.in_fragment {
+        if frame.fin { return .Message { opcode: frame.opcode, payload: frame.payload } }
+        m.in_fragment = true
+        m.frag_opcode = frame.opcode
+    }
+    m.frag_buf.append_copy(frame.payload)
+    if !frame.fin { return .Partial }
+    m.in_fragment = false
+    let payload: Vec<u8> = []
+    std.mem.swap(mut payload, mut m.frag_buf)
+    .Message { opcode: m.frag_opcode, payload }
+}
+
+/// One whole, unmasked server frame.
+pub fn encode_server_frame(opcode: WsOpcode, payload: [u8]) -> Vec<u8> {
+    let n = payload.len()
+    let out = std.bytes.Bytes.with_capacity(n + 10)
+    out.push_byte(128 | opcode_bits(opcode))
+    if n < 126 {
+        out.push_byte(n.to_u8())
+    } else if n < 65536 {
+        out.push_byte(126)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(n)
+    }
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_text(text: str) -> Vec<u8> { encode_server_frame(.Text, text) }
+
+pub fn encode_pong(payload: [u8]) -> Vec<u8> { encode_server_frame(.Pong, payload) }
+
+pub fn encode_close(code: u16) -> Vec<u8> {
+    let status: [u8; 2] = [(code >> 8).to_u8(), (code & 255).to_u8()]
+    encode_server_frame(.Close, status)
+}

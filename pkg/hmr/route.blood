@@ -1,0 +1,187 @@
+/// The security gate and route table of the development server. It matches `hot/transport.cjs` of
+/// Rattlepack: a browser page on another origin, or one that points its own domain at this machine,
+/// gets no route.
+namespace bp_hmr
+
+/// The longest entry path a request may name.
+const MAX_ENTRY: u64 = 512
+
+/// The messages a hot client reads. `/rattle-hot` is Rattlepack's client, which reloads on any
+/// message it does not know, such as Metro's `update-start`.
+@derive(Copy, Eq)
+pub enum HotWire {
+    Metro
+    Rattle
+}
+
+/// What a request that passed the gate asks for. `key` is `<platform>:<entry>`.
+pub enum Route {
+    Status
+    MessageWs
+    HotWs { entry: str, platform: str, key: str, revision: str, wire: HotWire }
+    Bundle { entry: str, platform: str, key: str }
+    SourceMap { entry: str, platform: str, key: str, revision: Option<str> }
+    HotScript { update_id: str, is_map: bool }
+    Asset { rel_path: str, platform: str, hash: Option<str> }
+    Symbolicate
+}
+
+/// The key that a bundle and its clients share.
+pub fn route_key(platform: str, entry: str) -> str { "$platform:$entry" }
+
+/// `Host` must name the address the request came in on. An Android emulator reaches this
+/// machine's loopback through 10.0.2.2.
+priv fn host_allowed(host: str, local_addr: str, port: u16) -> bool {
+    if local_addr.is_empty() { return false }
+    if local_addr == "127.0.0.1" {
+        return host == "localhost:$port" || host == "127.0.0.1:$port" || host == "10.0.2.2:$port"
+    }
+    host == "$local_addr:$port"
+}
+
+priv fn platform_ok(platform: str) -> bool { platform == "ios" || platform == "android" }
+
+priv fn script_name(name: str) -> bool {
+    name.ends_with(".js") || name.ends_with(".jsx") || name.ends_with(".ts") || name.ends_with(".tsx")
+}
+
+/// Every segment is `[A-Za-z0-9_-][A-Za-z0-9_.-]*`, so none is empty, hidden, `.` or `..`.
+priv fn entry_ok(entry: str) -> bool {
+    if entry.is_empty() || entry.len() > MAX_ENTRY || !script_name(entry) { return false }
+    let first = true
+    for i in 0..entry.len() {
+        let c = entry.byte(i)
+        if c == '/' {
+            if first { return false }
+            first = true
+            continue
+        }
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' && (first || c != '.') { return false }
+        first = false
+    }
+    !first
+}
+
+/// `s` with its `%XX` escapes decoded, and `+` as a space in a query. `.None` for a broken escape,
+/// a NUL or bytes that are not UTF-8.
+priv fn percent_decode(s: str, form: bool) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' {
+            if i + 2 >= s.len() { return .None }
+            let hi = std.enc.hex_nibble(s.byte(i + 1))?
+            let lo = std.enc.hex_nibble(s.byte(i + 2))?
+            c = hi * 16 + lo
+            i += 3
+        } else {
+            if form && c == '+' { c = ' ' }
+            i += 1
+        }
+        if c == 0 { return .None }
+        out.push_byte(c)
+    }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// The first value of `name` in the query.
+priv fn query_param(query: str, name: str) -> Option<str> {
+    for pair in query.split("&") {
+        let cut = try { pair.find("=")? } catch { NotFound {} => pair.len() }
+        let key: view str = pair[0..cut]
+        let decoded = percent_decode(key.to_owned(), true)
+        if decoded is .Some(k) && k == name {
+            let from = if cut < pair.len() { cut + 1 } else { cut }
+            let value: view str = pair[from..]
+            return percent_decode(value.to_owned(), true)
+        }
+    }
+    .None
+}
+
+priv fn asset_route(encoded: str, query: str) -> Option<Route> {
+    let platform = query_param(query, "platform")?
+    if !platform_ok(platform) { return .None }
+    let rel_path = percent_decode(encoded, false)?
+    for part in rel_path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return .None }
+    }
+    .Some(.Asset { rel_path, platform, hash: query_param(query, "hash") })
+}
+
+/// `<rev>/<id>.js` or `<rev>/<id>.map` under a hot script prefix, where `<id>` is a number.
+priv fn hot_script(rest: str) -> Option<Route> {
+    let is_map = rest.ends_with(".map")
+    if !is_map && !rest.ends_with(".js") { return .None }
+    let stem: view str = rest[0..rest.len() - if is_map { 4 } else { 3 }]
+    let parts = stem.to_owned().split("/")
+    if parts.len() != 2 || parts[0].is_empty() { return .None }
+    let number: view str = parts[1]
+    let from: u64 = if number.starts_with("-") { 1 } else { 0 }
+    if number.len() == from { return .None }
+    for i in from..number.len() {
+        if !std.text.is_ascii_digit(number.byte(i)) { return .None }
+    }
+    .Some(.HotScript { update_id: stem.to_owned(), is_map })
+}
+
+priv fn hot_ws(query: str, wire: HotWire) -> Option<Route> {
+    let platform = query_param(query, "platform")?
+    let entry = query_param(query, "entry")?
+    let revision = query_param(query, "revision")?
+    if !platform_ok(platform) || !entry_ok(entry) || revision.is_empty() { return .None }
+    let key = route_key(platform, entry)
+    .Some(.HotWs { entry, platform, key, revision, wire })
+}
+
+/// `/<name>.bundle` and `/<name>.map`. `name` gets `.js` when it names no script type.
+priv fn bundle_route(path: str, query: str, main_entry: Option<str>) -> Option<Route> {
+    let is_map = path.ends_with(".map")
+    if !is_map && !path.ends_with(".bundle") { return .None }
+    let cut = path.len() - if is_map { 4 } else { 7 }
+    if cut <= 1 { return .None }
+    let name: str = path[1..cut].clone()
+    // What a debug build of an Expo app asks for, whatever its entry is.
+    if name == ".expo/.virtual-metro-entry" {
+        if main_entry is .Some(main) { name = main.clone() }
+    }
+    if !script_name(name) { name.push(".js") }
+    let platform = query_param(query, "platform")?
+    if !platform_ok(platform) || !entry_ok(name) { return .None }
+    let key = route_key(platform, name)
+    if is_map { return .Some(.SourceMap { entry: name, platform, key, revision: query_param(query, "revision") }) }
+    .Some(.Bundle { entry: name, platform, key })
+}
+
+/// The route of one request, or `.None` when the request is refused. `local_addr` is the address of
+/// this machine that the request reached.
+pub fn parse_route(method: str, target: str, host: Option<str>, origin: Option<str>,
+                   sec_fetch_site: Option<str>, local_addr: str, port: u16,
+                   main_entry: Option<str>) -> Option<Route> {
+    let .Some(name) = host else { return .None }
+    if !host_allowed(name, local_addr, port) { return .None }
+    if origin is .Some(from) && from != "http://$name" { return .None }
+    if sec_fetch_site is .Some(site) && site != "same-origin" { return .None }
+    if !target.starts_with("/") { return .None }
+    let cut = try { target.find("?")? } catch { NotFound {} => target.len() }
+    let path: str = target[0..cut].clone()
+    let from = if cut < target.len() { cut + 1 } else { cut }
+    let query: str = target[from..].clone()
+    if method == "POST" && path == "/symbolicate" { return .Some(.Symbolicate) }
+    if method != "GET" { return .None }
+    if path.starts_with("/assets/") {
+        let rest: view str = path[8..]
+        return asset_route(rest.to_owned(), query)
+    }
+    if path == "/status" { return .Some(.Status) }
+    if path == "/message" { return .Some(.MessageWs) }
+    if path == "/hot" || path == "/blood-hot" { return hot_ws(query, .Metro) }
+    if path == "/rattle-hot" { return hot_ws(query, .Rattle) }
+    if path.starts_with("/blood-hot/") || path.starts_with("/rattle-hot/") {
+        let skip: u64 = if path.starts_with("/blood-hot/") { 11 } else { 12 }
+        let rest: view str = path[skip..]
+        return hot_script(rest.to_owned())
+    }
+    bundle_route(path, query, main_entry)
+}

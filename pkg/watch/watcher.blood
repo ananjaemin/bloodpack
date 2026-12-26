@@ -1,0 +1,99 @@
+/// One recursive watch per project. macOS gives a process few `FSEvents` streams
+/// (anomalyco/blood#6048), so a root costs one stream, however many directories it has.
+namespace bp_watch
+
+@derive(Copy, Eq, Show)
+pub enum ChangeKind { Create, Modify, Delete, Overflow }
+
+/// A changed path. An `Overflow` has the root: events were lost, and anything below may differ.
+pub struct FileChange {
+    pub kind: ChangeKind
+    pub path: str
+}
+
+/// `ignore_globs` has rules in the syntax of `.gitignore`. They add to `ALWAYS_IGNORED`.
+pub struct WatcherConfig {
+    pub root: str
+    pub coalesce_ms: u32 = 30
+    pub ignore_globs: Vec<str> = []
+}
+
+/// Tools write here all the time, and no module comes from here.
+priv const ALWAYS_IGNORED: [str; 2] = [".git", "**/node_modules/.cache"]
+
+pub linear struct ProjectWatcher {
+    priv inner: watch.Watch
+    priv root: str
+}
+
+/// Watches everything below `config.root`, a directory. Paths of changes are absolute and real.
+pub fn ProjectWatcher.open(config: WatcherConfig) -> ProjectWatcher needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(config.root)?
+    let inner_config = watch.Config.new()
+    inner_config.coalesce_ms = config.coalesce_ms.to_u64()
+    for rule in ALWAYS_IGNORED { inner_config.ignore.push(rule.clone()) }
+    for rule in config.ignore_globs { inner_config.ignore.push(rule.clone()) }
+    let inner = watch.Watch.open(move inner_config)?
+    if inner.attach(root).is_none() {
+        watch.Watch.close(move inner)
+        fail std.sys.io(.Invalid, root)
+    }
+    ProjectWatcher { inner, root }
+}
+
+priv fn change_kind(kind: watch.Kind) -> ChangeKind {
+    match kind {
+        .Create => .Create,
+        .Update => .Modify,
+        .Delete => .Delete,
+    }
+}
+
+/// Waits up to `wait_ms` for changes and answers each path once, with its last kind. An overflow
+/// comes first. Fails when the root itself is gone, because nothing would be reported again.
+pub fn ProjectWatcher.poll_changes(mut w: ProjectWatcher, wait_ms: u64) -> Vec<FileChange>
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError }
+{
+    if w.inner.count() == 0 { fail std.sys.io(.NotFound, w.root) }
+    let events: Vec<watch.Event> = []
+    let _ = w.inner.next_batch(mut events, wait_ms)?
+    let lost: Vec<watch.Overflow> = []
+    let changes: Vec<FileChange> = []
+    if w.inner.take_overflow(mut lost) > 0 {
+        changes.push(FileChange { kind: .Overflow, path: w.root.clone() })
+    }
+    let places: Map<str, u64> = Map.new()
+    for event in events {
+        let path = bp_resolver.normalize(event.path)
+        let kind = change_kind(event.kind)
+        let at = places.ensure_str(path, changes.len())
+        if at == changes.len() {
+            changes.push(FileChange { kind, path })
+        } else {
+            changes[at].kind = kind
+        }
+    }
+    changes
+}
+
+pub fn ProjectWatcher.close(move w: ProjectWatcher) needs { std.sys.Fs } {
+    let ProjectWatcher { inner, root: _ } = move w
+    watch.Watch.close(move inner)
+}
+
+@derive(std.Json)
+priv struct ChangeLine {
+    kind: str
+    path: str
+}
+
+/// One line of the `watch` command, without its newline: `{"kind":"modify","path":"/app/a.js"}`.
+pub fn format_change_json(c: FileChange) -> str {
+    let kind: str = match c.kind {
+        .Create => "create",
+        .Modify => "modify",
+        .Delete => "delete",
+        .Overflow => "overflow",
+    }
+    std.json.encode(ChangeLine { kind, path: c.path.clone() })
+}

@@ -1,0 +1,306 @@
+/// The graph behind a Unix domain socket. A connection carries one request and one reply, each a
+/// line of JSON. The end of the stream also ends a request, as Rattlepack's client sends it.
+///
+/// Requests: `{"op":"build","entry":..,"platform":..,"since":..,"changed":[..],"explicit":..}`,
+/// `{"op":"status"}` and `{"op":"stop"}`. Replies: `{"result":..}` or `{"error":".."}`.
+namespace bp_watch
+
+/// The longest path that every system takes for a socket, in bytes.
+pub const MAX_SOCKET_PATH: u64 = 103
+
+/// The longest request, without its newline.
+pub const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024
+
+priv const RECEIVE_BYTES: u64 = 64 * 1024
+
+/// `session.first_revision` is ignored: the daemon takes it from the clock.
+/// A client that has not sent its request or read the reply after `client_timeout_ms` is dropped,
+/// because the others wait for it.
+pub struct DaemonConfig {
+    pub session: SessionConfig = SessionConfig {}
+    pub client_timeout_ms: u64 = 5000
+}
+
+/// A socket that listens. `close` it on every path.
+pub linear struct Daemon {
+    priv listener: std.os.Fd
+    priv path: str
+    /// The socket file that this daemon made. Another daemon can own the path later.
+    priv inode: u64
+    /// `"<path>.lock"`, locked from before the stale socket goes until the socket does.
+    priv lock: std.os.Fd
+    /// The socket and the lock are still this daemon's.
+    priv owns: bool
+    priv timeout_ns: u64
+    priv session: DaemonSession
+}
+
+@derive(std.Json)
+priv struct WireRequest {
+    op: str
+    entry: Option<str>
+    platform: Option<str>
+    since: Option<u64>
+    changed: Option<Vec<str>>
+    explicit: Option<bool>
+}
+
+@derive(std.Json)
+priv struct ErrorReply { error: str }
+
+priv fn error_json(message: str) -> str { std.json.encode(ErrorReply { error: message.clone() }) }
+
+priv fn check_socket_path(path: str) fails { std.sys.IoError } {
+    if path.len() > MAX_SOCKET_PATH { fail std.sys.io_of(std.os.ENAMETOOLONG, path) }
+    if path.is_empty() { fail std.sys.io(.Invalid, path) }
+}
+
+/// Makes this process the only daemon that may replace or make the socket at `path`. Two daemons
+/// that start together would otherwise both find a dead socket, and the one that bound first would
+/// lose its file to the other.
+///
+/// The lock file is never removed: whoever still had it open could lock the old file while another
+/// daemon locks a new one. The system drops the lock when the process ends, however it ends.
+priv fn lock_socket(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
+        e => {
+            if e.kind is .WouldBlock { fail std.sys.io_of(std.os.EADDRINUSE, path) }
+            fail e
+        },
+    }
+    fd
+}
+
+/// Removes the socket that a killed daemon left. Only a socket that refuses connections is one:
+/// other files and running daemons fail. macOS also refuses when too many clients wait at once, so
+/// one refusal is not enough.
+priv fn remove_stale(path: str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if stamp_at(path).kind == .Absent { return }
+    if stamp_at(path).kind != .Other { fail std.sys.io(.Exists, path) }
+    for _ in 0..5 {
+        let refused = try {
+            let fd = std.sys.Unix.connect(path)?
+            std.sys.Net.close_quiet(move fd)
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .NotFound { return }
+                kind == .Other { code: std.os.ECONNREFUSED }
+            }
+        }
+        if !refused { fail std.sys.io_of(std.os.EADDRINUSE, path) }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    std.sys.Fs.remove(path)?
+}
+
+/// Listens at `socket_path`, which only this user can open. Clients can connect once this returns.
+pub fn Daemon.bind(socket_path: str, move config: DaemonConfig) -> Daemon
+    needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError }
+{
+    check_socket_path(socket_path)?
+    let lock = lock_socket(socket_path)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    remove_stale(socket_path)?
+    let listener = std.sys.Unix.listen_with_mode(socket_path, 16, 0o600)?
+    let DaemonConfig { session, client_timeout_ms } = move config
+    // Milliseconds stay exact in JavaScript, and builds never outrun them.
+    session.first_revision = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    Daemon {
+        listener,
+        path: socket_path.clone(),
+        inode: stamp_at(socket_path).inode,
+        lock,
+        owns: true,
+        timeout_ns: client_timeout_ms.saturating_mul(1_000_000),
+        session: DaemonSession.new(move session),
+    }
+}
+
+/// Removes the socket if it is still the one that was made, and answers whether it is gone. One
+/// that stays behind does no harm, because the next daemon replaces it.
+priv fn remove_socket(path: str, inode: u64) -> bool needs { std.sys.Fs } {
+    if stamp_at(path).inode != inode { return true }
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Gives up the path, so that another daemon can bind it while this one still runs. Afterwards
+/// this one never touches the path again.
+priv fn Daemon.release(mut d: Daemon) needs { std.sys.Fs } {
+    if !d.owns || !remove_socket(d.path, d.inode) { return }
+    d.owns = false
+    std.sys.Fs.lock(d.lock, .Unlock) ?? ()
+}
+
+/// Stops listening and removes the socket.
+pub fn Daemon.close(move d: Daemon) needs { std.sys.Net, std.sys.Fs } {
+    let Daemon { listener, path, inode, lock, owns, timeout_ns: _, session: _ } = move d
+    if owns { let _ = remove_socket(path, inode) }
+    std.sys.Net.close_quiet(move listener)
+    std.sys.Fs.close_quiet(move lock)
+}
+
+/// Answers requests one after the other until one is `stop`. A client that breaks off or sends
+/// nonsense only loses its own reply.
+pub fn Daemon.run(mut d: Daemon, extract_deps: (str, str) -> Result<Vec<RawDep>, BuildError>)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError }
+{
+    loop {
+        let peer = std.sys.Unix.accept(d.listener) catch {
+            std.sys.IoError { kind, .. } if kind == .Other { code: std.os.ECONNABORTED } => continue,
+            e => fail e,
+        }
+        defer std.sys.Net.close_quiet(move peer)
+        let served = try d.serve_peer(peer, extract_deps)
+        if served is .Ok(stop) && stop { break }
+    }
+}
+
+/// Answers one request, and whether it was `stop`.
+priv fn Daemon.serve_peer(mut d: Daemon, peer: std.os.Fd, extract_deps: (str, str) -> Result<Vec<RawDep>, BuildError>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError }
+{
+    std.sys.Net.set_nonblocking(peer, true)?
+    let line = read_request(peer, d.timeout_ns)?
+    let stop = false
+    let reply: str = match line {
+        .Some(text) => answer(mut d.session, text, mut stop, extract_deps),
+        .None => error_json("Request exceeds $MAX_REQUEST_BYTES bytes"),
+    }
+    // The path is free before the client hears so. It can start another daemon at once.
+    if stop { d.release() }
+    reply.push("\n")
+    // A client that left does not keep the daemon from stopping.
+    let sent = try send_reply(peer, reply, d.timeout_ns)
+    if stop { return true }
+    sent?
+    false
+}
+
+/// The reply to one request, without its newline. `stop` becomes true if it asks for that.
+priv fn answer(
+    mut session: DaemonSession, line: [u8], mut stop: bool, extract_deps: (str, str) -> Result<Vec<RawDep>, BuildError>,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let request = try { std.json.decode_bytes<WireRequest>(line)? } catch {
+        std.json.Bad { .. } => return error_json("Invalid request")
+    }
+    match request.op {
+        "status" => "{\"result\":${session.status_json()}}",
+        "stop" => {
+            stop = true
+            "{\"result\":{\"stopped\":true}}"
+        }
+        "build" => {
+            let build = BuildRequest {
+                entry: request.entry ?? "",
+                platform: request.platform ?? "ios",
+                since: request.since,
+                changed: request.changed ?? [],
+                explicit: request.explicit ?? false,
+            }
+            try { "{\"result\":${session.build(build, extract_deps)?}}" } catch {
+                BuildError { message } => error_json(message)
+            }
+        }
+        _ => error_json("Unknown daemon operation"),
+    }
+}
+
+/// Waits until `fd` is ready. Fails at `deadline`.
+priv fn wait_ready(fd: std.os.Fd, flag: std.sys.InterestFlag, deadline: u64)
+    needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(flag))?
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail std.sys.io(.TimedOut, "") }
+        if std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))? > 0 { return }
+    }
+}
+
+/// The line that `peer` sends, or `.None` if it is too long. Holds at most one piece more than the
+/// limit.
+priv fn read_request(peer: std.os.Fd, timeout_ns: u64) -> Option<std.bytes.Bytes>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ns)
+    let data = std.bytes.Bytes.new()
+    loop {
+        let from = data.len()
+        let got = std.sys.Net.recv_upto(peer, mut data, RECEIVE_BYTES) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                wait_ready(peer, .Readable, deadline)?
+                continue
+            },
+            e => fail e,
+        }
+        let end = std.bytes.find_byte(data.view_of(), from, data.len(), '\n')
+        if end > MAX_REQUEST_BYTES { return .None }
+        if end < data.len() || got == 0 {
+            data.truncate(end)
+            return .Some(data)
+        }
+        // A client that never pauses has the same time as one that does.
+        if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, "") }
+    }
+}
+
+priv fn send_reply(peer: std.os.Fd, reply: str, timeout_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    let data = std.bytes.Bytes.with_capacity(reply.len())
+    data.push_str(reply)
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ns)
+    let sent: u64 = 0
+    while sent < data.len() {
+        sent += std.sys.Net.send_from(peer, data, sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                wait_ready(peer, .Writable, deadline)?
+                0
+            },
+            e => fail e,
+        }
+    }
+}
+
+/// Serves graphs at `socket_path` until a client sends `stop`, then removes the socket. Use
+/// `Daemon.bind` and `Daemon.run` to do something in between, like printing `ready`.
+pub fn serve_unix(socket_path: str, move config: DaemonConfig, extract_deps: (str, str) -> Result<Vec<RawDep>, BuildError>)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError }
+{
+    let daemon = Daemon.bind(socket_path, move config)?
+    defer Daemon.close(move daemon)
+    daemon.run(extract_deps)?
+}
+
+/// Sends one request to the daemon at `socket_path` and answers its reply, a line of JSON without
+/// the newline. A build takes as long as it takes, so this has no time limit.
+pub fn request_unix(socket_path: str, req_json: str) -> str needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    check_socket_path(socket_path)?
+    if req_json.len() > MAX_REQUEST_BYTES { fail std.sys.io(.Invalid, socket_path) }
+    let fd = std.sys.Unix.connect(socket_path)?
+    defer std.sys.Net.close_quiet(move fd)
+    // JSON has raw newlines only between its tokens.
+    let line = req_json.replace("\n", " ")
+    line.push("\n")
+    std.sys.Net.send(fd, line)?
+    let data = std.bytes.Bytes.new()
+    loop {
+        let from = data.len()
+        if std.sys.Net.recv_upto(fd, mut data, RECEIVE_BYTES)? == 0 { fail std.sys.io(.UnexpectedEof, socket_path) }
+        let end = std.bytes.find_byte(data.view_of(), from, data.len(), '\n')
+        if end < data.len() {
+            data.truncate(end)
+            break
+        }
+    }
+    data.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, socket_path) }
+}

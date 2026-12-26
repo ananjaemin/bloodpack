@@ -1,0 +1,109 @@
+/// Request bodies in the chunked transfer coding (RFC 9112, section 7.1).
+namespace bp_hmr
+
+/// The longest chunk-size line, with its extensions.
+priv const MAX_CHUNK_LINE: u64 = 1024
+/// All trailer lines together.
+priv const MAX_TRAILER: u64 = 16_384
+
+@derive(Copy, Eq)
+priv enum ChunkPart {
+    Size
+    Data
+    DataEnd
+    Trailer
+}
+
+@derive(Copy, Eq)
+pub enum ChunkStatus {
+    /// The body has not fully arrived.
+    More
+    Done
+    Malformed
+    TooLarge
+}
+
+/// A body that arrives in pieces. Each byte is read once, however the peer splits it.
+pub struct ChunkedBody {
+    pub body: std.bytes.Bytes
+    priv part: ChunkPart = .Size
+    /// What the current chunk still lacks.
+    priv left: u64 = 0
+    priv trailer: u64 = 0
+}
+
+pub fn ChunkedBody.new() -> ChunkedBody { ChunkedBody { body: std.bytes.Bytes.new() } }
+
+/// The size on a chunk-size line, or `.None` for a malformed one. A size above `max` comes back as
+/// some size above it, so no number of digits can overflow.
+priv fn chunk_size(line: [u8], max: u64) -> Option<u64> {
+    let size: u64 = 0
+    let at: u64 = 0
+    while at < line.len() {
+        let .Some(digit) = std.enc.hex_nibble(line[at]) else { break }
+        size = if size > max / 16 { max + 1 } else { size * 16 + digit.to_u64() }
+        at += 1
+    }
+    if at == 0 { return .None }
+    let digits = at
+    while at < line.len() && (line[at] == ' ' || line[at] == '\t') { at += 1 }
+    if at == line.len() { return if at == digits { .Some(size) } else { .None } }
+    if line[at] != ';' { return .None }
+    .Some(size)
+}
+
+/// A bare CR or LF inside a line is where two parsers disagree on its end, so no control byte passes.
+priv fn plain_line(line: [u8]) -> bool {
+    for i in 0..line.len() {
+        if (line[i] < 32 && line[i] != '\t') || line[i] == 127 { return false }
+    }
+    true
+}
+
+/// Decodes what `input` holds and sets `used` to how much of it is done with. The caller passes the
+/// rest again with what follows. The body never grows past `max`.
+pub fn ChunkedBody.feed(mut b: ChunkedBody, input: [u8], max: u64, mut used: u64) -> ChunkStatus {
+    used = 0
+    let have = input.len()
+    loop {
+        if b.part == .Data {
+            let n = if b.left < have - used { b.left } else { have - used }
+            b.body.push_bytes(input[used..used + n])
+            used += n
+            b.left -= n
+            if b.left != 0 { return .More }
+            b.part = .DataEnd
+        }
+        if b.part == .DataEnd {
+            if used < have && input[used] != '\r' { return .Malformed }
+            if have - used < 2 { return .More }
+            if input[used + 1] != '\n' { return .Malformed }
+            used += 2
+            b.part = .Size
+        }
+        let limit: u64 = if b.part == .Size { MAX_CHUNK_LINE } else { MAX_TRAILER - b.trailer }
+        let to = if have - used < limit + 2 { have } else { used + limit + 2 }
+        let end = std.bytes.find(input, used, to, "\r\n")
+        if end == to {
+            // A CR at the end may still get its LF.
+            let seen = if to > used && input[to - 1] == '\r' { to - 1 } else { to }
+            if to - used == limit + 2 || !plain_line(input[used..seen]) { return .Malformed }
+            return .More
+        }
+        let line: [u8] = input[used..end]
+        if !plain_line(line) { return .Malformed }
+        used = end + 2
+        if b.part == .Size {
+            let .Some(size) = chunk_size(line, max) else { return .Malformed }
+            if size > max - b.body.len() { return .TooLarge }
+            b.left = size
+            b.part = if size == 0 { .Trailer } else { .Data }
+        } else {
+            if line.is_empty() { return .Done }
+            // Trailers are checked and dropped.
+            let colon = std.bytes.find(line, 0, line.len(), ":")
+            if colon == 0 || colon == line.len() { return .Malformed }
+            b.trailer += line.len()
+        }
+    }
+}

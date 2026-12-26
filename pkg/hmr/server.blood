@@ -1,0 +1,880 @@
+/// One thread, every socket non-blocking, one readiness queue. The caller owns the loop: it calls
+/// `step` and publishes builds in between.
+namespace bp_hmr
+
+pub struct ServerConfig {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 8081
+    pub project_root: str
+    pub main_entry: Option<str> = .None
+    pub max_symbolicate_bytes: u64 = 1_048_576
+    pub heartbeat_ms: u64 = 5000
+}
+
+/// The last patch of a route, as the frames to send. It serves a client that misses the edit between
+/// loading the bundle and opening its socket.
+priv struct Patch {
+    base: str
+    revision: str
+    frames: Vec<u8>
+    rattle_frames: Vec<u8>
+}
+
+priv struct RouteState {
+    code: str = ""
+    map: str = ""
+    has_bundle: bool = false
+    /// The build that `code` and `map` belong to. An update moves only `revision`.
+    bundle_revision: Option<str> = .None
+    /// The build that clients are on after the last update.
+    revision: Option<str> = .None
+    patch: Option<Patch> = .None
+    /// The error message of a broken build, as JSON.
+    error: Option<str> = .None
+    rattle_error: str = ""
+    error_body: str = ""
+}
+
+priv struct HotFile {
+    js: str
+    map: str
+}
+
+/// How many hot updates stay loadable.
+priv const MAX_HOT_SCRIPTS: u64 = 64
+/// A patch above this size is sent but not kept.
+priv const MAX_PATCH: u64 = 1_048_576
+/// A client with this much unread output is dropped.
+priv const MAX_PENDING: u64 = 8_388_608
+priv const MAX_ASSET: u64 = 67_108_864
+priv const MAX_HEAD: u64 = 16_384
+priv const MAX_CLIENTS: u64 = 256
+priv const RECV_CHUNK: u64 = 65_536
+priv const REQUEST_NS: u64 = 30_000_000_000
+priv const CLOSING_NS: u64 = 5_000_000_000
+priv const LISTENER: u64 = 9_223_372_036_854_775_808
+
+/// What the server serves. Only the publisher adds to it; requests only read.
+pub struct BundleStore {
+    priv routes: Map<str, RouteState>
+    priv scripts: Map<str, HotFile>
+}
+
+priv fn take_state(mut store: BundleStore, key: str) -> RouteState {
+    match store.routes.remove(key) {
+        .Some(state) => state,
+        .None => RouteState {},
+    }
+}
+
+/// Stores a finished build. A new revision drops the kept patch, and any build error ends.
+pub fn BundleStore.set_bundle(mut b: BundleStore, platform: str, entry: str, move code: str,
+                              move map: str, revision: str) {
+    let key = route_key(platform, entry)
+    let state = take_state(mut b, key)
+    let same = state.revision is .Some(current) && current == revision
+    if !same { state.patch = .None }
+    state.code = code
+    state.map = map
+    state.has_bundle = true
+    state.bundle_revision = .Some(revision.clone())
+    state.revision = .Some(revision.clone())
+    state.error = .None
+    state.error_body = ""
+    b.routes.insert(move key, move state)
+}
+
+pub fn BundleStore.revision(b: BundleStore, platform: str, entry: str) -> Option<str> {
+    let key = route_key(platform, entry)
+    let .Some(state) = b.routes.get_view(key) else { return .None }
+    if state.revision is .Some(current) { .Some(current.clone()) } else { .None }
+}
+
+/// Stores the code of one hot update, served as `/blood-hot/<update_id>.js` and `.map`. `update_id`
+/// is `<revision>/<number>`.
+pub fn BundleStore.set_hot_script(mut b: BundleStore, update_id: str, move js: str, move map: str) {
+    let _ = b.scripts.shift_remove(update_id)
+    while b.scripts.len() >= MAX_HOT_SCRIPTS {
+        let oldest: str = b.scripts.keys_view()[0].clone()
+        let _ = b.scripts.shift_remove(oldest)
+    }
+    b.scripts.insert(update_id.clone(), HotFile { js, map })
+}
+
+@derive(Copy, Eq)
+priv enum ConnKind {
+    Http
+    /// A request whose chunked body is arriving in `chunks`.
+    Body
+    /// The last bytes are queued. Input is thrown away until the peer closes.
+    Closing
+    /// A hot client that reads Metro's messages.
+    Hot
+    /// A hot client that reads Rattlepack's.
+    RattleHot
+    Message
+}
+
+priv fn is_hot(kind: ConnKind) -> bool { kind == .Hot || kind == .RattleHot }
+
+@derive(Copy, Eq)
+priv enum Watching {
+    Read
+    ReadWrite
+    Write
+}
+
+priv struct Conn {
+    kind: ConnKind = .Http
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    sent: u64 = 0
+    /// The route a hot client follows.
+    key: str = ""
+    message: WsMessage = WsMessage {}
+    chunks: Option<ChunkedBody> = .None
+    /// When the connection is dropped, or 0 for never.
+    deadline: u64 = 0
+    peer_done: bool = false
+    shut: bool = false
+    watching: Watching = .Read
+}
+
+pub struct HmrServer {
+    priv config: ServerConfig
+    priv root: str
+    priv listener: i32
+    priv port: u16
+    priv poller: std.sys.Poller
+    priv conns: Map<i32, Conn>
+    priv next_beat: u64
+    pub store: BundleStore
+}
+
+priv fn close_fd(fd: i32) needs { std.sys.Net } {
+    let handle = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move handle)
+}
+
+priv fn lan(config: ServerConfig) -> bool { config.host != "127.0.0.1" && config.host != "localhost" }
+
+/// Listens on `config.host:config.port`. Port 0 picks a free one; `bound_port` names it.
+pub fn HmrServer.bind(move config: ServerConfig) -> HmrServer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(config.project_root)?
+    let ip = try {
+        std.sys.Ipv4Addr.parse(if config.host == "localhost" { "127.0.0.1" } else { config.host })?
+    } catch {
+        std.Malformed { .. } => { fail std.sys.io(.Invalid, config.host) },
+    }
+    let handle = std.sys.Net.listen(std.sys.SocketAddr.v4(ip, config.port), std.sys.ListenOptions {})?
+    let listener = std.os.into_raw(move handle)
+    errdefer close_fd(listener)
+    let borrowed = std.os.from_raw(listener)
+    defer { let _ = std.os.into_raw(move borrowed) }
+    std.sys.Net.set_nonblocking(borrowed, true)?
+    let port = std.sys.Net.local_port(borrowed)?
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register(mut poller, listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let next_beat = std.sys.Clock.now()
+    HmrServer {
+        config, root, listener, port, poller,
+        conns: Map.new(),
+        next_beat,
+        store: BundleStore { routes: Map.new(), scripts: Map.new() },
+    }
+}
+
+pub fn HmrServer.bound_port(s: HmrServer) -> u16 { s.port }
+
+/// How many connections are open.
+pub fn HmrServer.client_count(s: HmrServer) -> u64 { s.conns.len() }
+
+/// Closes every connection and the listener.
+pub fn HmrServer.close(move s: HmrServer) needs { std.sys.Net, std.sys.Poll } {
+    let server = s
+    for fd in server.conns.keys_view() { close_fd(fd) }
+    close_fd(server.listener)
+    std.sys.Poll.close(mut server.poller) ?? ()
+}
+
+priv fn drop_conn(mut poller: std.sys.Poller, fd: i32) needs { std.sys.Net, std.sys.Poll } {
+    std.sys.Poll.deregister(mut poller, fd) ?? ()
+    close_fd(fd)
+}
+
+priv fn pending(c: Conn) -> u64 { c.outbox.len() - c.sent }
+
+/// Writes what the socket takes now. `false` means the connection is finished.
+priv fn flush(mut poller: std.sys.Poller, fd: i32, mut c: Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let handle = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move handle) }
+    while c.sent < c.outbox.len() {
+        let wrote: Option<u64> = try {
+            .Some(std.sys.Net.send_from(handle, c.outbox, c.sent)?)
+        } catch {
+            std.sys.IoError { kind, path: _ } => {
+                if kind is .WouldBlock { .Some(0) } else { .None }
+            },
+        }
+        let .Some(n) = wrote else { return false }
+        if n == 0 { break }
+        c.sent += n
+    }
+    if c.sent == c.outbox.len() {
+        c.outbox.clear()
+        c.sent = 0
+        if c.kind == .Closing {
+            if c.peer_done { return false }
+            if !c.shut {
+                c.shut = true
+                std.sys.Net.shutdown_write(handle) ?? ()
+            }
+        } else if c.peer_done {
+            return false
+        }
+    } else if c.sent > MAX_HEAD * 64 {
+        c.outbox.consume(c.sent)
+        c.sent = 0
+    }
+    // A peer that stopped sending stays readable, so only writing is watched then.
+    let want: Watching = if pending(c) == 0 { .Read } else if c.peer_done { .Write } else { .ReadWrite }
+    if want == c.watching { return true }
+    c.watching = want
+    let interest = match want {
+        .Read => std.sys.Interest.of(.Readable),
+        .Write => std.sys.Interest.of(.Writable),
+        .ReadWrite => std.sys.Interest.of(.Readable).with(.Writable),
+    }
+    try {
+        std.sys.Poll.modify(mut poller, fd, std.sys.Token { raw: fd.to_u64() }, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+/// Queues the last bytes of a connection.
+priv fn finish(mut c: Conn, now: u64) {
+    c.kind = .Closing
+    c.deadline = now + CLOSING_NS
+}
+
+priv fn respond(mut c: Conn, now: u64, status: str, content_type: str, extra: str, body: [u8]) {
+    let size = body.len()
+    c.outbox.push_str("HTTP/1.1 $status\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Type: $content_type\r\nContent-Length: $size\r\n$extra\r\n")
+    c.outbox.push_bytes(body)
+    finish(mut c, now)
+}
+
+priv fn refuse(mut c: Conn, now: u64, status: str, text: str) {
+    respond(mut c, now, status, "text/plain; charset=utf-8", "", text)
+}
+
+/// The path part of `new URL('file:///' + root).pathname.slice(1)`, which is how the React Native
+/// CLI writes the root it expects. It also keeps line breaks out of the header.
+priv fn file_url_path(root: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(root.len())
+    for i in 0..root.len() {
+        let c = root.byte(i)
+        if c <= ' ' || c >= 127 || c == '"' || c == '#' || c == '<' || c == '>' || c == '?' || c == '^' || c == '`' || c == '{' || c == '}' {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((c >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((c & 15).to_u64()))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The bytes of an asset, or `.None`. Only files of a known type inside the project are served, and
+/// no hidden ones: a request must not be able to read `.env` or a key file.
+priv fn read_asset(root: str, rel_path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    if rel_path.starts_with(".") || rel_path.contains("/.") { return .None }
+    try {
+        let real = std.sys.Fs.resolve(std.path.join(root, rel_path))?
+        let prefix = std.path.join(root, "")
+        let inside = real.starts_with(prefix) && !real[prefix.len() - 1..].contains("/.")
+        if !inside || asset_content_type(real) == "application/octet-stream" { return .None }
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(real, MAX_ASSET)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+}
+
+/// Answers a posted stack with the same frames. Mapping them to sources is not done here.
+priv fn symbolicate(body: [u8]) -> Option<str> {
+    try {
+        let whole = std.json.Cursor.new(body)
+        whole.skip_value()?
+        let end = whole.offset()
+        if !std.bytes.trim_ascii(body[end..]).is_empty() { return .None }
+        let top = std.json.Cursor.new(body)
+        let .Some(stack) = top.get_field("stack")? else { return .None }
+        if !(stack.kind()? is .Array) { return .None }
+        let raw = stack.raw()?
+        let frames = std.json.Cursor.new(raw)
+        while frames.next_elem()? is .Some(frame) {
+            if !(frame.kind()? is .Object) { return .None }
+        }
+        let text = std.bytes.to_str(raw)?
+        .Some("{\"stack\":$text,\"codeFrame\":null}")
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn answer_stack(mut c: Conn, now: u64, answer: Option<str>) {
+    match answer {
+        .Some(text) => respond(mut c, now, "200 OK", "application/json; charset=utf-8", "", text),
+        .None => refuse(mut c, now, "400 Bad Request", "Expected a stack"),
+    }
+}
+
+/// Moves what arrived of a chunked body out of the inbox, and answers once it is whole.
+priv fn on_body(mut c: Conn, now: u64, max: u64) {
+    let .Some(taken) = c.chunks.take() else { return }
+    let chunks = taken
+    let used: u64 = 0
+    let status = chunks.feed(c.inbox.view_of(), max, mut used)
+    c.inbox.consume(used)
+    match status {
+        .More => { c.chunks = .Some(chunks) },
+        .Done => {
+            let answer = symbolicate(chunks.body.view_of())
+            answer_stack(mut c, now, answer)
+        },
+        .Malformed => refuse(mut c, now, "400 Bad Request", "Bad request"),
+        .TooLarge => refuse(mut c, now, "413 Payload Too Large", "Too large"),
+    }
+}
+
+priv struct Request {
+    method: str
+    target: str
+    /// Chunked bodies came with HTTP/1.1.
+    http10: bool
+    host: Option<str> = .None
+    origin: Option<str> = .None
+    site: Option<str> = .None
+    length: Option<str> = .None
+    upgrade: Option<str> = .None
+    connection: Option<str> = .None
+    ws_key: Option<str> = .None
+    ws_version: Option<str> = .None
+    encoding: Option<str> = .None
+}
+
+/// Stores a header once. A second one with the same name makes the request ambiguous.
+priv fn once(mut slot: Option<str>, move value: str) -> bool {
+    if slot is .Some(_) { return false }
+    slot = .Some(value)
+    true
+}
+
+priv fn parse_head(head: str) -> Option<Request> {
+    let lines = head.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() != 3 || !words[2].starts_with("HTTP/1.") { return .None }
+    let r = Request { method: words[0].clone(), target: words[1].clone(), http10: words[2] == "HTTP/1.0" }
+    for i in 1..lines.len() {
+        let line: view str = lines[i]
+        let colon = try { line.find(":")? } catch { NotFound {} => 0 }
+        if colon == 0 { return .None }
+        let name = std.text.ascii_lower_str(line[0..colon].clone())
+        if name.contains(" ") || name.contains("\t") { return .None }
+        let value = line[colon + 1..].clone().trim()
+        let ok = if name == "host" { once(mut r.host, move value) }
+            else if name == "origin" { once(mut r.origin, move value) }
+            else if name == "sec-fetch-site" { once(mut r.site, move value) }
+            else if name == "content-length" { once(mut r.length, move value) }
+            else if name == "upgrade" { once(mut r.upgrade, move value) }
+            else if name == "connection" { once(mut r.connection, move value) }
+            else if name == "sec-websocket-key" { once(mut r.ws_key, move value) }
+            else if name == "sec-websocket-version" { once(mut r.ws_version, move value) }
+            else if name == "transfer-encoding" { once(mut r.encoding, move value) }
+            else { true }
+        if !ok { return .None }
+    }
+    .Some(r)
+}
+
+/// The address of this machine that the request reached, for `parse_route`. A listener on every
+/// interface can't ask its socket, so it takes the address that `Host` names when it is one of this
+/// machine's.
+priv fn local_address(config: ServerConfig, host: Option<str>) -> str needs { std.sys.Net } {
+    if !lan(config) { return "127.0.0.1" }
+    if config.host != "0.0.0.0" { return config.host.clone() }
+    let .Some(value) = host else { return "" }
+    let parts = value.split(":")
+    let name: str = parts[0].clone()
+    if name == "localhost" || name == "127.0.0.1" || name == "10.0.2.2" { return "127.0.0.1" }
+    let addrs = try { std.sys.Net.local_addrs()? } catch { std.sys.IoError { kind: _, path: _ } => [] }
+    for addr in addrs {
+        if addr.text() == name { return name }
+    }
+    ""
+}
+
+priv fn websocket_key(r: Request) -> Option<str> {
+    let .Some(upgrade) = r.upgrade else { return .None }
+    let .Some(connection) = r.connection else { return .None }
+    let .Some(version) = r.ws_version else { return .None }
+    let .Some(key) = r.ws_key else { return .None }
+    if !std.text.eq_ignore_ascii_case(upgrade, "websocket") || version != "13" { return .None }
+    if !std.text.ascii_lower_str(connection).contains("upgrade") || key.len() != 24 { return .None }
+    .Some(key.clone())
+}
+
+priv fn serve_route(route: Route, mut c: Conn, now: u64, store: BundleStore, root: str)
+    needs { std.sys.Fs } {
+    match route {
+        .Status => {
+            let path = file_url_path(root)
+            respond(mut c, now, "200 OK", "text/plain; charset=utf-8", "X-React-Native-Project-Root: $path\r\n", "packager-status:running")
+        },
+        .Bundle { key, .. } => {
+            let found = store.routes.get_view(key)
+            if found is .Some(state) {
+                if state.error is .Some(_) {
+                    respond(mut c, now, "500 Internal Server Error", "application/json; charset=utf-8", "", state.error_body)
+                } else if state.has_bundle {
+                    respond(mut c, now, "200 OK", "application/javascript; charset=utf-8", "", state.code)
+                } else {
+                    refuse(mut c, now, "404 Not Found", "Not found")
+                }
+            } else {
+                refuse(mut c, now, "404 Not Found", "Not found")
+            }
+        },
+        .SourceMap { key, revision, .. } => {
+            let found = store.routes.get_view(key)
+            if found is .Some(state) && state.has_bundle && !state.map.is_empty() && same_revision(revision, state.bundle_revision) {
+                respond(mut c, now, "200 OK", "application/json; charset=utf-8", "", state.map)
+            } else {
+                refuse(mut c, now, "404 Not Found", "Not found")
+            }
+        },
+        .HotScript { update_id, is_map } => {
+            if store.scripts.get_view(update_id) is .Some(file) {
+                if is_map {
+                    respond(mut c, now, "200 OK", "application/json; charset=utf-8", "", file.map)
+                } else {
+                    respond(mut c, now, "200 OK", "application/javascript; charset=utf-8", "", file.js)
+                }
+            } else {
+                refuse(mut c, now, "404 Not Found", "Not found")
+            }
+        },
+        .Asset { rel_path, .. } => {
+            match read_asset(root, rel_path) {
+                .Some(data) => respond(mut c, now, "200 OK", asset_content_type(rel_path), "", data.view_of()),
+                .None => refuse(mut c, now, "404 Not Found", "Unknown asset"),
+            }
+        },
+        // `POST` and the socket routes never get here.
+        _ => refuse(mut c, now, "403 Forbidden", "Forbidden"),
+    }
+}
+
+/// A request without a revision takes the map of the bundle that is served.
+priv fn same_revision(asked: Option<str>, current: Option<str>) -> bool {
+    let .Some(wanted) = asked else { return true }
+    let .Some(have) = current else { return false }
+    wanted == have
+}
+
+/// Switches to WebSocket and greets a hot client: its errors, the patch it missed, or a reload.
+priv fn upgrade(route: Route, ws_key: str, mut c: Conn, now: u64, store: BundleStore) {
+    let accept = ws_accept_key(ws_key)
+    let response = encode_upgrade_response(accept)
+    c.outbox.push_bytes(response)
+    c.deadline = 0
+    match route {
+        .MessageWs => { c.kind = .Message },
+        .HotWs { entry, platform, key, revision, wire } => {
+            let rattle = wire == .Rattle
+            c.kind = if rattle { .RattleHot } else { .Hot }
+            c.key = key.clone()
+            let found = store.routes.get_view(key)
+            let current: Option<str> = if found is .Some(state) && state.revision is .Some(value) { .Some(value.clone()) } else { .None }
+            let fresh = current is .Some(value) && value == revision
+            let caught = !fresh && found is .Some(state) && state.patch is .Some(patch) && patch.base == revision && current is .Some(value) && patch.revision == value
+            if fresh || caught {
+                if found is .Some(state) {
+                    if caught && state.patch is .Some(patch) {
+                        c.outbox.push_bytes(if rattle { patch.rattle_frames } else { patch.frames })
+                    }
+                    if state.error is .Some(message) {
+                        let frame = encode_text(if rattle { state.rattle_error } else { message })
+                        c.outbox.push_bytes(frame)
+                    }
+                }
+            } else {
+                let text = reload_json(entry, platform, current)
+                let frame = encode_text(text)
+                c.outbox.push_bytes(frame)
+                let bye = encode_close(1000)
+                c.outbox.push_bytes(bye)
+                finish(mut c, now)
+            }
+        },
+        _ => finish(mut c, now),
+    }
+}
+
+/// Answers the HTTP request in the inbox once it has arrived.
+priv fn on_request(mut c: Conn, now: u64, config: ServerConfig, port: u16, root: str, store: BundleStore)
+    needs { std.sys.Net, std.sys.Fs } {
+    let have = c.inbox.len()
+    let at = std.bytes.find(c.inbox, 0, have, "\r\n\r\n")
+    if at == have || at > MAX_HEAD {
+        if have > MAX_HEAD { refuse(mut c, now, "431 Request Header Fields Too Large", "Too large") }
+        return
+    }
+    let head: Option<str> = try { .Some(c.inbox.to_str_range(0, at)?) } catch { std.Malformed { .. } => .None }
+    let parsed: Option<Request> = if head is .Some(text) { parse_head(text) } else { .None }
+    let .Some(r) = parsed else {
+        refuse(mut c, now, "400 Bad Request", "Bad request")
+        return
+    }
+    let local = local_address(config, r.host)
+    let route = parse_route(r.method, r.target, r.host, r.origin, r.site, local, port, config.main_entry)
+    let .Some(found) = route else {
+        refuse(mut c, now, "403 Forbidden", "Forbidden")
+        return
+    }
+    if r.encoding is .Some(coding) {
+        // With both headers, a proxy in front could see another end of the request than this server.
+        if r.length is .Some(_) || r.http10 {
+            refuse(mut c, now, "400 Bad Request", "Bad request")
+        } else if !(found is .Symbolicate) {
+            refuse(mut c, now, "411 Length Required", "Length required")
+        } else if !std.text.eq_ignore_ascii_case(coding, "chunked") {
+            refuse(mut c, now, "501 Not Implemented", "Unknown transfer coding")
+        } else {
+            c.inbox.consume(at + 4)
+            c.kind = .Body
+            c.chunks = .Some(ChunkedBody.new())
+        }
+        return
+    }
+    match found {
+        .Symbolicate => {
+            let declared = r.length ?? "0"
+            let length: Option<u64> = try { .Some(std.num.parse_u64(declared)?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow {} => .None,
+            }
+            let .Some(size) = length else {
+                refuse(mut c, now, "400 Bad Request", "Bad request")
+                return
+            }
+            // Refused from the header, so an oversized body is never buffered.
+            if size > config.max_symbolicate_bytes {
+                refuse(mut c, now, "413 Payload Too Large", "Too large")
+                return
+            }
+            let from = at + 4
+            if have - from < size { return }
+            let answer = symbolicate(c.inbox.view_range(from, from + size))
+            answer_stack(mut c, now, answer)
+        },
+        .MessageWs | .HotWs { .. } => {
+            match websocket_key(r) {
+                .Some(key) => {
+                    c.inbox.consume(at + 4)
+                    upgrade(found, key, mut c, now, store)
+                },
+                .None => refuse(mut c, now, "403 Forbidden", "Forbidden"),
+            }
+        },
+        _ => serve_route(found, mut c, now, store, root),
+    }
+}
+
+/// Reads the frames a WebSocket client sent: pings are answered and a close is returned, also
+/// between the fragments of a message. A hot client has nothing else to say; commands on `/message`
+/// are ignored.
+priv fn on_frames(mut c: Conn, now: u64) {
+    let limit: u64 = if is_hot(c.kind) { 1024 } else { 1_048_576 }
+    while is_hot(c.kind) || c.kind == .Message {
+        match decode_client_frame(c.inbox.view_of(), limit) {
+            .Incomplete => return,
+            .Invalid { code } => {
+                let bye = encode_close(code)
+                c.outbox.push_bytes(bye)
+                finish(mut c, now)
+            },
+            .Frame { frame, consumed } => {
+                c.inbox.consume(consumed)
+                match frame.opcode {
+                    // Pings from a client that reads no answers must not grow the queue.
+                    .Ping => if pending(c) <= MAX_PENDING {
+                        let pong = encode_pong(frame.payload)
+                        c.outbox.push_bytes(pong)
+                    },
+                    .Pong => {},
+                    .Close => {
+                        let bye = encode_close(1000)
+                        c.outbox.push_bytes(bye)
+                        finish(mut c, now)
+                    },
+                    _ => {
+                        let refused: Option<u16> = match c.message.add(move frame, limit) {
+                            .Partial => .None,
+                            .Message { .. } => if is_hot(c.kind) { .Some(1008) } else { .None },
+                            .Invalid { code } => .Some(code),
+                        }
+                        if refused is .Some(code) {
+                            let bye = encode_close(code)
+                            c.outbox.push_bytes(bye)
+                            finish(mut c, now)
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Handles one readiness event of a connection.
+priv fn on_conn(mut s: HmrServer, fd: i32, readable: bool, failed: bool, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let .Some(c) = s.conns.remove(fd) else { return }
+    let alive = true
+    if readable && !c.peer_done {
+        let handle = std.os.from_raw(fd)
+        let got: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(handle, mut c.inbox, RECV_CHUNK)?)
+        } catch {
+            std.sys.IoError { kind, path: _ } => {
+                if !(kind is .WouldBlock) || failed { alive = false }
+                .None
+            },
+        }
+        let _ = std.os.into_raw(move handle)
+        if got is .Some(n) && n == 0 { c.peer_done = true }
+    }
+    if alive {
+        if c.kind == .Http { on_request(mut c, now, s.config, s.port, s.root, s.store) }
+        if c.kind == .Body { on_body(mut c, now, s.config.max_symbolicate_bytes) }
+        if is_hot(c.kind) || c.kind == .Message {
+            on_frames(mut c, now)
+        }
+        if c.kind == .Closing { c.inbox.clear() }
+        // A request that can't complete any more, or a socket nobody reads.
+        if c.peer_done && (c.kind == .Http || c.kind == .Body) && pending(c) == 0 { alive = false }
+    }
+    if alive {
+        let queued = pending(c)
+        alive = flush(mut s.poller, fd, mut c)
+        // The limit on a closing connection is for silence, not for a large bundle on a slow link.
+        if c.kind == .Closing && pending(c) < queued { c.deadline = now + CLOSING_NS }
+    }
+    if alive {
+        s.conns.insert(fd, move c)
+    } else {
+        drop_conn(mut s.poller, fd)
+    }
+}
+
+priv fn accept_all(mut s: HmrServer, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let listener = std.os.from_raw(s.listener)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        let _ = std.os.into_raw(move listener)
+        let .Some(client) = next else { break }
+        let fd = std.os.into_raw(move client)
+        let watched = s.conns.len() < MAX_CLIENTS && (try {
+            std.sys.Poll.register(mut s.poller, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Readable))?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        })
+        if watched {
+            s.conns.insert(fd, Conn {
+                inbox: std.bytes.Bytes.new(),
+                outbox: std.bytes.Bytes.new(),
+                deadline: now + REQUEST_NS,
+            })
+        } else {
+            close_fd(fd)
+        }
+    }
+}
+
+/// Queues `frames` on every connection of `kind` that follows `key`, and writes what it can. A
+/// client that stopped reading is dropped, so it reconnects instead of buffering every edit.
+priv fn send_to_clients(mut s: HmrServer, kind: ConnKind, key: str, frames: [u8]) -> u64
+    needs { std.sys.Net, std.sys.Poll } {
+    let fds: Vec<i32> = []
+    for fd in s.conns.keys_view() { fds.push(fd) }
+    let sent: u64 = 0
+    for fd in fds {
+        let .Some(c) = s.conns.remove(fd) else { continue }
+        let alive = true
+        if c.kind == kind && c.key == key {
+            if pending(c) > MAX_PENDING {
+                alive = false
+            } else {
+                c.outbox.push_bytes(frames)
+                alive = flush(mut s.poller, fd, mut c)
+                if alive { sent += 1 }
+            }
+        }
+        if alive {
+            s.conns.insert(fd, move c)
+        } else {
+            drop_conn(mut s.poller, fd)
+        }
+    }
+    sent
+}
+
+/// Sends the hot clients of `key` the frames of the protocol each one reads.
+priv fn send_to_hot(mut s: HmrServer, key: str, frames: [u8], rattle_frames: [u8]) -> u64
+    needs { std.sys.Net, std.sys.Poll } {
+    send_to_clients(mut s, .Hot, key, frames) + send_to_clients(mut s, .RattleHot, key, rattle_frames)
+}
+
+priv fn expire(mut s: HmrServer, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let late: Vec<i32> = []
+    for fd in s.conns.keys_view() {
+        if s.conns.get_view(fd) is .Some(c) && c.deadline != 0 && now >= c.deadline { late.push(fd) }
+    }
+    for fd in late {
+        let _ = s.conns.remove(fd)
+        drop_conn(mut s.poller, fd)
+    }
+}
+
+/// Over Wi-Fi a connection can end without either side being told, so hot clients get a beat.
+priv fn heartbeat(mut s: HmrServer, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let every = s.config.heartbeat_ms
+    if every == 0 || !lan(s.config) || now < s.next_beat { return }
+    s.next_beat = now + every * 1_000_000
+    let beat = encode_text("{\"type\":\"ping\",\"every\":$every}")
+    let keys: Vec<str> = []
+    for fd in s.conns.keys_view() {
+        if s.conns.get_view(fd) is .Some(c) && is_hot(c.kind) && !keys.contains(c.key) { keys.push(c.key.clone()) }
+    }
+    for key in keys { let _ = send_to_hot(mut s, key, beat, beat) }
+}
+
+/// Waits up to `timeout_ms` for socket events and handles them. Returns how many there were.
+pub fn HmrServer.step(mut s: HmrServer, timeout_ms: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let _ = std.sys.Poll.wait(mut s.poller, mut ready, .Some(timeout_ms * 1_000_000))?
+    let now = std.sys.Clock.now()
+    let incoming = false
+    for i in 0..ready.len() {
+        let token = ready[i].token.raw
+        if token == LISTENER {
+            incoming = true
+        } else {
+            let readable = ready[i].readable || ready[i].hangup || ready[i].error
+            on_conn(mut s, token.to_i32(), readable, ready[i].error, now)
+        }
+    }
+    // Accepted last, so a descriptor closed above can't take its old events.
+    if incoming { accept_all(mut s, now) }
+    expire(mut s, now)
+    heartbeat(mut s, now)
+    ready.len()
+}
+
+/// Sends an update from `base_revision` to `revision` to the clients of a route, and keeps it for a
+/// client that is still on `base_revision`. If the store holds neither revision, the clients can't
+/// be on `base_revision`, so they are told to reload. `inverse_json` is for `/rattle-hot` clients, as
+/// in `rattle_update_json`. The stored bundle and map stay those of the last `set_bundle`. Returns
+/// how many clients it reached.
+pub fn HmrServer.publish_update(mut s: HmrServer, platform: str, entry: str, base_revision: str,
+                                revision: str, added_json: str, modified_json: str,
+                                deleted_json: str, inverse_json: str = "") -> u64
+    needs { std.sys.Net, std.sys.Poll } {
+    let key = route_key(platform, entry)
+    let state = take_state(mut s.store, key)
+    let applies = state.revision is .Some(current) && (current == base_revision || current == revision)
+    state.revision = .Some(revision.clone())
+    state.error = .None
+    state.error_body = ""
+    state.patch = .None
+    let frames: Vec<u8> = []
+    let text = reload_json(entry, platform, .Some(revision.clone()))
+    let rattle_frames = encode_text(text)
+    if applies {
+        let start = encode_text(update_start_json(false))
+        let body = update_json(revision, added_json, modified_json, deleted_json)
+        let update = encode_text(body)
+        let done = encode_text(update_done_json())
+        frames.append_copy(start)
+        frames.append_copy(update)
+        frames.append_copy(done)
+        let rattle = rattle_update_json(entry, platform, base_revision, revision, added_json, modified_json, inverse_json)
+        if rattle is .Some(message) { rattle_frames = encode_text(message) }
+        if frames.len() <= MAX_PATCH && base_revision != revision {
+            state.patch = .Some(Patch { base: base_revision.clone(), revision: revision.clone(), frames: frames.clone(), rattle_frames: rattle_frames.clone() })
+        }
+    } else {
+        frames.append_copy(rattle_frames)
+    }
+    s.store.routes.insert(key.clone(), move state)
+    send_to_hot(mut s, key, frames, rattle_frames)
+}
+
+/// Shows a build error on the clients of a route, and answers bundle requests with it until a build
+/// succeeds.
+pub fn HmrServer.publish_error(mut s: HmrServer, platform: str, entry: str, err_type: str,
+                               message: str) -> u64
+    needs { std.sys.Net, std.sys.Poll } {
+    let key = route_key(platform, entry)
+    let state = take_state(mut s.store, key)
+    let text = error_json(err_type, message)
+    let kind = quoted(err_type)
+    let detail = quoted(message)
+    state.error_body = "{\"type\":$kind,\"message\":$detail,\"errors\":[]}"
+    let frame = encode_text(text)
+    state.error = .Some(text)
+    let rattle_text = rattle_error_json(entry, platform, message)
+    let rattle_frame = encode_text(rattle_text)
+    state.rattle_error = rattle_text
+    s.store.routes.insert(key.clone(), move state)
+    send_to_hot(mut s, key, frame, rattle_frame)
+}
+
+/// Ends a build error when the fix left nothing to update.
+pub fn HmrServer.clear_error(mut s: HmrServer, platform: str, entry: str) -> u64
+    needs { std.sys.Net, std.sys.Poll } {
+    let key = route_key(platform, entry)
+    let state = take_state(mut s.store, key)
+    state.error = .None
+    state.error_body = ""
+    s.store.routes.insert(key.clone(), move state)
+    let frames = encode_text(update_start_json(false))
+    let done = encode_text(update_done_json())
+    frames.append_copy(done)
+    let clear = encode_text(rattle_clear_json(entry, platform))
+    send_to_hot(mut s, key, frames, clear)
+}
+
+/// Tells every app on `/message` to reload. Returns how many there are.
+pub fn HmrServer.broadcast_reload(mut s: HmrServer) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let frame = encode_text(device_reload_json())
+    send_to_clients(mut s, .Message, "", frame)
+}
+
+/// Opens the developer menu of every app on `/message`.
+pub fn HmrServer.broadcast_dev_menu(mut s: HmrServer) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let frame = encode_text(device_dev_menu_json())
+    send_to_clients(mut s, .Message, "", frame)
+}

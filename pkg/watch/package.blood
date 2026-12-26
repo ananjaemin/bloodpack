@@ -1,0 +1,15 @@
+Package {
+    name: "bp_watch"
+    caps: [.Clock, .Env, .Fs, .Net]
+    // Tests run the daemon and its client as two tasks, and name sockets after the process.
+    test_caps: [.Process, .Scheduler]
+    // No C and no symbols of its own: `watch.Watch.next_batch` needs `std.os.Libc`, which only a
+    // package with `ffi` can provide, and the tests do.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "bp_graph", caps: [] }
+        Dep { name: "bp_resolver", caps: [.Fs] }
+    ]
+}

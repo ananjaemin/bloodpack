@@ -1,0 +1,111 @@
+namespace bp_extract
+
+priv fn binding(t: Vec<Token>,i: u64) -> bool {
+    if t[i].raw == "require" { return true }
+    if t[i].raw == "..." { return t[i+1].raw != "..." && binding(t,i+1) }
+    let obj = t[i].raw == "{"
+    if !obj && t[i].raw != "[" { return false }
+    for r in parts(t,i+1,t[i].pair) {
+        let j = next(t,r.a)
+        if obj && j < r.b && t[j].raw == ":" {
+            if binding(t,j+1) { return true }
+        } else if binding(t,r.a) { return true }
+    }
+    false
+}
+priv fn statement_end(t: Vec<Token>,start: u64) -> u64 {
+    if t[start].raw == "{" { return t[start].pair+1 }
+    let i = start
+    while i < t.len()-8 && t[i].raw != ";" && t[i].raw != "," && (t[i].pair == 0 || t[i].pair > i) {
+        i = next(t,i)
+    }
+    i
+}
+priv fn control(p: str) -> bool {
+    p == "if" || p == "while" || p == "switch" || p == "with" || p == "for"
+}
+priv fn declaration(t: Vec<Token>,i: u64) -> bool {
+    let j = i+1
+    while j < t.len()-8 {
+        if binding(t,j) { return true }
+        j = next(t,j)
+        while j < t.len()-8 && t[j].raw != "," {
+            if t[j].raw == ";" || t[j].raw == ")" || t[j].raw == "}" ||
+                t[j].line > t[j-1].line && word(byte(t[j].raw,0)) && t[j-1].raw != "=" { return false }
+            j = next(t,j)
+        }
+        j += 1
+    }
+    false
+}
+priv fn type_spec(t: Vec<Token>,r: Span) -> bool {
+    (t[r.a].raw == "type" || t[r.a].raw == "typeof") && r.b > r.a+1 && t[r.a+1].raw != "as"
+}
+priv fn type_decl(t: Vec<Token>,i: u64) -> bool {
+    (t[i+1].raw == "type" || t[i+1].raw == "typeof") && t[i+2].raw != "from" && t[i+2].raw != ","
+}
+priv fn import_binding(t: Vec<Token>,i: u64) -> bool {
+    if type_decl(t,i) { return false }
+    if t[i+1].raw == "require" { return true }
+    let j = if t[i+2].raw == "," { i+3 } else { i+1 }
+    if t[j].raw == "*" { return t[j+2].raw == "require" }
+    if t[j].raw == "{" {
+        for r in parts(t,j+1,t[j].pair) {
+            if !type_spec(t,r) && r.b > r.a && t[r.b-1].raw == "require" { return true }
+        }
+    }
+    false
+}
+
+// Record the complete extent of each binding before visiting calls, including
+// earlier references in the same block and var declarations in child blocks.
+priv fn shadows(t: Vec<Token>) -> Vec<bool> {
+    let n = t.len()-8
+    let blocks = Vec.new<Span>()
+    let functions = Vec.new<Span>()
+    let root = Span {a:1,b:n}
+    blocks.push(root)
+    functions.push(root)
+    let hidden = Vec.filled<bool>(t.len(),false)
+    for i in 1..n {
+        while blocks[blocks.len()-1].b <= i { let _ = blocks.pop() ?? root }
+        while functions[functions.len()-1].b <= i { let _ = functions.pop() ?? root }
+        let p = t[i-1].raw.clone()
+        let x = t[i].raw.clone()
+        if x == "{" { blocks.push(Span {a:i,b:t[i].pair+1}) }
+        let area = blocks[blocks.len()-1]
+        let bound = false
+        if x == "(" && t[i].pair > i {
+            let j = t[i].pair+1
+            if p == "for" { blocks.push(Span {a:i,b:statement_end(t,j)}) }
+            let body = j
+            if t[j].raw == ":" && (i >= 2 && t[i-2].raw == "function" || p == "function" || p == "=" || p == "(") {
+                while body < n && t[body].raw != "{" && t[body].raw != "=>" && t[body].raw != ";" { body += 1 }
+            }
+            if t[body].raw == "=>" { body += 1 }
+            if !control(p) && (t[body-1].raw == "=>" || t[body].raw == "{") {
+                area = Span {a:i,b:statement_end(t,body)}
+                if p != "catch" { functions.push(area) }
+                for r in parts(t,i+1,j-1) {
+                    if binding(t,r.a) { bound = true }
+                }
+                if p == "require" && i >= 2 && t[i-2].raw == "function" { bound = true }
+            }
+        } else if x == "=>" && p != ")" {
+            area = Span {a:i,b:statement_end(t,i+1)}
+            functions.push(area)
+            bound = p == "require"
+        } else if x == "import" && p != "." { bound = import_binding(t,i) }
+        else if p != "declare" && t[i+1].raw != ":" && (x == "const" || x == "let" || x == "var") {
+            if x == "var" { area = functions[functions.len()-1] }
+            bound = declaration(t,i)
+        } else if (x == "class" || x == "function" || x == "component" || x == "hook") &&
+            p != "declare" && p != "=" && p != "(" && p != ":" && p != "," && p != "return" {
+            bound = t[i+1].raw == "require"
+        }
+        if bound {
+            for j in area.a..area.b { hidden[j] = true }
+        }
+    }
+    hidden
+}

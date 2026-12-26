@@ -1,0 +1,110 @@
+namespace bp_extract
+
+test "Flow declarations and JSX expressions" {
+    let r = extract("import type {P} from 't'; import typeof X from 'x'; import {type T, f} from 'a'; export * as ns from 'b'; component View(p: P) {return <X a={require('c')}>require('text')</X>}", "a.js")
+    assert r.edges.len() == 3
+    assert r.edges[0].request == "a"
+    assert r.edges[1].request == "b"
+    assert r.edges[2].request == "c"
+}
+test "TSX types and import equals" {
+    let r = extract("type R = import('t').T; import type X = require('x'); import Y = require('y'); export {type Z} from 'z'; const v = <V load={() => import(`p`)} />", "v.tsx")
+    assert r.edges.len() == 2
+    assert r.edges[0].mode == .Require && r.edges[0].request == "y"
+    assert r.edges[1].is_async && r.edges[1].request == "p"
+}
+test "comments regex division and nested templates" {
+    let r = extract(r#"#!usr/bin/env node
+// require('no')
+/* import("no") */ const re = /require('no')[/]/g; x / require('yes');
+const s = `a${`b${import('nested')}`}`; require(`x${v}`)"#,"a.js")
+    assert r.edges.len() == 2
+    assert r.edges[1].request == "nested"
+    assert r.computed.len() == 1
+}
+test "literal cooking and UTF16 positions" {
+    let r = extract(r#"'😀';require('\x61' + ('\u0062' + `\u{1F600}`)); require.resolveWeak("w")"#,"a.js")
+    assert r.edges.len() == 2
+    assert r.edges[0].request == "ab😀"
+    assert r.edges[0].start == 13 && r.edges[0].column == 13
+    assert r.edges[1].weak
+}
+test "require bindings apply before declarations" {
+    let r = extract("function f(){require('a'); if(x){var require}} {require('b');class require{}} try{}catch(require){require('c')} function g({x:require}){require('d');import('ok')} {const [require]=x;require('e')} require('last')","a.js")
+    assert r.edges.len() == 2
+    assert r.edges[0].request == "ok"
+    assert r.edges[1].request == "last"
+}
+test "imports shadow all require forms" {
+    let r = extract("require(x);require.resolveWeak('x');require.context('x');require.unstable_importMaybeSync(x);import require from 'r';import(y)","a.js")
+    assert r.edges.len() == 1 && r.contexts.is_empty()
+    assert r.computed.len() == 1 && r.computed[0].kind == "import()"
+}
+test "context defaults filters and optional arguments" {
+    let r = extract(r#"require.context('a');require.context('b',!1,/a\/b/i,'lazy');require.context('c',void 0,new RegExp("x","g"),'lazy-once');require.context('d',!0,undefined,'eager')"#,"a.js")
+    assert r.contexts.len() == 4
+    assert r.contexts[0].end == 20 && r.contexts[0].pattern == ".*"
+    assert !r.contexts[1].recursive && r.contexts[1].flags == "i"
+    assert r.contexts[2].pattern == "x" && r.contexts[2].flags == "g"
+    assert r.contexts[3].recursive
+}
+test "computed calls and invalid contexts" {
+    let r = extract("require();require(x,y);require.resolveWeak(x);require.unstable_importMaybeSync('x');require.context();require.context('a',x);require.context('a',true,x);require.context('a',true,/x/,'bad');require.context('a',true,/x/,'sync',0)","a.js")
+    assert r.computed.len() == 9
+    for i in 4..9 { assert r.computed[i].problem.is_some() }
+}
+test "JSON exclusion and serialization" {
+    assert extract_json("require('x')","p.JsON") == r#"{"edges":[],"computed":[],"contexts":[]}"#
+    let json = extract_json("require('a');import(x);require.context('d')","a.js")
+    assert json.contains(r#""mode":"require","async":false"#)
+    assert json.contains(r#""kind":"import()","problem":null"#)
+}
+test "control flow regex and typed parameters" {
+    let r = extract("if (ok) /require('bad')/.test(s); function f(require: any): void {require('bad')} const a: import('t').T = require('yes')","a.ts")
+    assert r.edges.len() == 1 && r.edges[0].request == "yes"
+}
+test "spread calls and rest bindings" {
+    let r = extract("async function f(){const o={...require('./d')}; g(...require('x')); return [...await import('y')]} function h(...require){require('hidden')}","a.js")
+    assert r.edges.len() == 3
+    assert r.edges[0].request == "./d" && r.edges[1].request == "x" && r.edges[2].request == "y"
+}
+test "generic arrows rewind JSX tokens and locations" {
+    let r = extract("const f = <T extends unknown>(a: T) => a; const g = <T>(x: T): T => x;\nconst h = () => {require('once')};\nimport('end')","a.tsx")
+    assert r.edges.len() == 2 && r.edges[0].request == "once"
+    assert r.edges[1].line == 3 && r.edges[1].column == 7
+    assert extract("type F = <T>(x: T) => T; require('flow')","a.js").edges.len() == 1
+    assert extract("const x = <List<Item> />; require('after')","a.tsx").edges.len() == 1
+    assert extract("const x = <List<Map<Item>> a={require('prop')}>require('text')</List>; import('after')","a.tsx").edges.len() == 2
+}
+test "string recovery and regex statement starts" {
+    assert extract("'broken\nrequire('a'); \"broken\rimport('b')","a.js").edges.len() == 2
+    let r = extract(r#"if (x) {}
+/['"]/.test(s); if (x) f(); else /'/.test(s); do /require('fake')/.test(s); while (x); require('real')"#,"a.js")
+    assert r.edges.len() == 1 && r.edges[0].request == "real"
+}
+test "JSX tag comments and raw multiline attributes" {
+    let r = extract(r#"const x = <X /* > {require('fake')} */ a="a
+b" // > {require('no')}
+ b="\" c={require('yes')} />; import('after')"#,"a.tsx")
+    assert r.edges.len() == 2 && r.edges[0].request == "yes" && r.edges[1].request == "after"
+}
+test "BOM counts as one UTF16 unit" {
+    let r = extract("﻿import 'first'","a.js")
+    assert r.edges.len() == 1 && r.edges[0].start == 8 && r.edges[0].column == 8
+}
+test "extends calls and private methods" {
+    let r = extract("class A extends require('base') { #require(x) {} m(){this.#require('e')} require(x) {} }","a.ts")
+    assert r.edges.len() == 1 && r.edges[0].request == "base" && r.computed.is_empty()
+}
+test "object values and semicolonless type boundaries" {
+    let r = extract("const o={a: import('./a'), b: import('./b')}; function f(a: number,b: import('type').B){} type Foo = string\nexport default () => import('x')","a.ts")
+    assert r.edges.len() == 3 && r.edges[0].request == "./a" && r.edges[1].request == "./b" && r.edges[2].request == "x"
+}
+test "property keys do not declare var" {
+    assert extract("const a={var: 1, require: 2}; const b={x:0,var:1,require:2};require('yes')","a.js").edges.len() == 1
+}
+test "excessive nesting unwinds without overflowing" {
+    let s = "require('before');"
+    for _ in 0..100000 { s.push("[") }
+    assert extract(s,"a.js").edges.len() == 1
+}

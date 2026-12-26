@@ -1,0 +1,7 @@
+Package {
+    name: "bp_hmr"
+    caps: [.Clock, .Fs, .Net, .Random]
+    deps: [
+        Dep { name: "bp_resolver", caps: [.Fs] }
+    ]
+}

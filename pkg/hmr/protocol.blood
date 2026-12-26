@@ -1,0 +1,124 @@
+/// The JSON that the server sends: Metro's HMR events, its `/message` commands, and asset types.
+namespace bp_hmr
+
+/// `text` as a JSON string, with its quotes.
+priv fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    std.json.push_str(mut out, text)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn array_or_empty(json: str) -> str {
+    if json.is_empty() { "[]" } else { json.clone() }
+}
+
+pub fn update_start_json(is_initial: bool) -> str {
+    "{\"type\":\"update-start\",\"body\":{\"isInitialUpdate\":$is_initial}}"
+}
+
+/// `added_json`, `modified_json` and `deleted_json` are JSON arrays that the caller built. An empty
+/// string stands for `[]`.
+pub fn update_json(revision_id: str, added_json: str, modified_json: str, deleted_json: str) -> str {
+    let id = quoted(revision_id)
+    let added = array_or_empty(added_json)
+    let modified = array_or_empty(modified_json)
+    let deleted = array_or_empty(deleted_json)
+    "{\"type\":\"update\",\"body\":{\"revisionId\":$id,\"isInitialUpdate\":false,\"added\":$added,\"modified\":$modified,\"deleted\":$deleted}}"
+}
+
+pub fn update_done_json() -> str { "{\"type\":\"update-done\"}" }
+
+pub fn error_json(err_type: str, message: str) -> str {
+    let kind = quoted(err_type)
+    let text = quoted(message)
+    "{\"type\":\"error\",\"body\":{\"type\":$kind,\"message\":$text,\"errors\":[]}}"
+}
+
+/// A caller's JSON array of modules as Rattlepack's `[id, code]` pairs. An element is such a pair, or
+/// a Metro object that holds one in `module`. `.None` when an element is neither.
+priv fn module_pairs(json: str) -> Option<str> {
+    if json.is_empty() { return .Some("[]") }
+    try {
+        let list = std.json.Cursor.new(json)
+        if !(list.kind()? is .Array) { return .None }
+        let out: str = "["
+        while list.next_elem()? is .Some(item) {
+            let whole: Option<std.json.Cursor> = if item.kind()? is .Object { item.get_field("module")? } else { .Some(item) }
+            let .Some(found) = whole else { return .None }
+            if !(found.kind()? is .Array) { return .None }
+            let raw = found.raw()?
+            let pair = std.json.Cursor.new(raw)
+            if !(pair.next_elem()? is .Some(id) && id.kind()? is .Number) { return .None }
+            if !(pair.next_elem()? is .Some(code) && code.kind()? is .Str) { return .None }
+            if pair.next_elem()? is .Some(_) { return .None }
+            if out.len() > 1 { out.push(",") }
+            out.push(std.bytes.to_str(raw)?)
+        }
+        if !std.bytes.trim_ascii(std.bytes.of_str(json)[list.offset()..]).is_empty() { return .None }
+        out.push("]")
+        .Some(out)
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// The update that a `/rattle-hot` client applies, or `.None` when the modules have no such form and
+/// the client must reload. `inverse_json` maps each modified module to its parents; an empty string
+/// stands for `{}`, with which the client reloads unless nothing was modified.
+pub fn rattle_update_json(entry: str, platform: str, base_revision: str, revision: str,
+                          added_json: str, modified_json: str, inverse_json: str) -> Option<str> {
+    let added = module_pairs(added_json)?
+    let modules = module_pairs(modified_json)?
+    let name = quoted(entry)
+    let os = quoted(platform)
+    let base = quoted(base_revision)
+    let id = quoted(revision)
+    let inverse = if inverse_json.is_empty() { "{}" } else { inverse_json.clone() }
+    .Some("{\"entry\":$name,\"platform\":$os,\"revision\":$id,\"type\":\"update\",\"baseRevision\":$base,\"added\":$added,\"modules\":$modules,\"inverseDependencies\":$inverse}")
+}
+
+/// A `/rattle-hot` client reads the message from the top level.
+pub fn rattle_error_json(entry: str, platform: str, message: str) -> str {
+    let name = quoted(entry)
+    let os = quoted(platform)
+    let text = quoted(message)
+    "{\"entry\":$name,\"platform\":$os,\"type\":\"error\",\"message\":$text}"
+}
+
+pub fn rattle_clear_json(entry: str, platform: str) -> str {
+    let name = quoted(entry)
+    let os = quoted(platform)
+    "{\"entry\":$name,\"platform\":$os,\"type\":\"clear\"}"
+}
+
+/// Tells a client on a build that no update can reach to load the bundle again.
+pub fn reload_json(entry: str, platform: str, revision: Option<str>) -> str {
+    let name = quoted(entry)
+    let os = quoted(platform)
+    let id = if revision is .Some(value) { quoted(value) } else { "null" }
+    "{\"type\":\"reload\",\"entry\":$name,\"platform\":$os,\"revision\":$id}"
+}
+
+pub fn device_reload_json() -> str { "{\"version\":2,\"method\":\"reload\"}" }
+
+pub fn device_dev_menu_json() -> str { "{\"version\":2,\"method\":\"devMenu\"}" }
+
+/// The type of an asset by the extension of its path. The server refuses every type that is not
+/// here. JSON must stay out: the project root holds `package.json` and files with credentials.
+pub fn asset_content_type(path: str) -> str {
+    let name = std.text.ascii_lower_str(path)
+    if name.ends_with(".png") { return "image/png" }
+    if name.ends_with(".jpg") || name.ends_with(".jpeg") { return "image/jpeg" }
+    if name.ends_with(".webp") { return "image/webp" }
+    if name.ends_with(".gif") { return "image/gif" }
+    if name.ends_with(".svg") { return "image/svg+xml" }
+    if name.ends_with(".ttf") { return "font/ttf" }
+    if name.ends_with(".otf") { return "font/otf" }
+    if name.ends_with(".mp4") { return "video/mp4" }
+    if name.ends_with(".mp3") { return "audio/mpeg" }
+    if name.ends_with(".wav") { return "audio/wav" }
+    if name.ends_with(".woff") { return "font/woff" }
+    if name.ends_with(".woff2") { return "font/woff2" }
+    "application/octet-stream"
+}

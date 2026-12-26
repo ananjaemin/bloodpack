@@ -1,0 +1,773 @@
+/// A module graph that stays in memory. A build works on a copy and commits it at the end, so a
+/// failure leaves the last revision as it was.
+///
+/// How much a build does depends on what changed. After an edit only that file is read again, and
+/// its requests are resolved again only if they differ. When a file or directory that an answer
+/// depends on comes, goes or is a changed `package.json`, every request is resolved again, but
+/// unchanged files are not read.
+namespace bp_watch
+
+/// A request in a source file. `mode` is `import` or `require` and picks the conditions of `exports`.
+/// A `weak` one (`require.resolveWeak`) only asks for an ID, so it is no edge.
+@derive(Eq)
+pub struct RawDep {
+    pub request: str
+    pub is_async: bool
+    pub weak: bool
+    pub mode: str = "import"
+}
+
+/// `deps` and `async_deps` have the real paths of the imports, in import order.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ModuleRecord {
+    pub id: u64
+    pub path: str
+    pub deps: Vec<str>
+    pub async_deps: Vec<str>
+}
+
+/// `entry` and `changed` are absolute. With `explicit` the disk is not searched for changes, and
+/// `changed` must have every one since the last build that succeeded. A directory in it stands for
+/// everything below. `since` is the revision the client has.
+pub struct BuildRequest {
+    pub entry: str
+    pub platform: str
+    pub since: Option<u64> = .None
+    pub changed: Vec<str> = []
+    pub explicit: bool = false
+}
+
+/// `extensions` and `closest` are those of `bp_resolver.Session.new`. Revisions count up from
+/// `first_revision`. A daemon picks another start each time, so that no client takes a revision of
+/// an earlier process for one of this process.
+pub struct SessionConfig {
+    pub first_revision: u64 = 1
+    pub extensions: Option<str> = .None
+    pub closest: bool = false
+}
+
+/// What the disk said about a path. `modified` is -1 if the path may have changed while it was read,
+/// which equals no later answer. A write in the same tick of the file clock can leave all other
+/// fields as they were.
+@derive(Copy, Eq)
+priv struct Stamp {
+    kind: PathKind
+    inode: u64 = 0
+    len: u64 = 0
+    modified: i64 = 0
+    changed: i64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum PathKind { Absent, File, Dir, Other }
+
+@derive(Eq)
+priv struct Edge {
+    path: str
+    is_async: bool
+}
+
+/// `edges` has the answers for the requests in `raw` that are not weak, in the same order.
+priv struct Module {
+    path: str
+    stamp: Stamp
+    /// A hash of the file if the stamp is uncertain, else 0.
+    digest: u64
+    raw: Vec<RawDep>
+    edges: Vec<Edge>
+}
+
+/// What has to stay true of a path for the answers of the resolver to stay the same.
+@derive(Copy, Eq)
+priv enum Expect { NoDir, Dir, File, Manifest, Listing, Link }
+
+/// `names` is what the resolver saw in a `Listing`, and where a `Link` points.
+priv struct Observed {
+    expect: Expect
+    path: str
+    names: str
+    stamp: Stamp
+}
+
+/// A committed graph. The ID of a module is its place in `modules`, and the entry comes first.
+/// Revision 0 is no graph.
+priv struct Graph {
+    entry: str
+    platform: str
+    explicit: bool
+    revision: u64
+    modules: Vec<Module>
+    ids: Map<str, u64>
+    observed: Vec<Observed>
+    order: Vec<u64>
+    cycles: Vec<Vec<u64>>
+}
+
+pub struct DaemonSession {
+    priv config: SessionConfig
+    priv next_revision: u64
+    priv graph: Graph
+    priv resolver: bp_resolver.Session
+    /// The changes of builds that failed since the last commit.
+    priv missed: Vec<str>
+    /// The last build failed, so the resolver may remember what it did not find then. The next build
+    /// starts it over.
+    priv failed: bool
+    /// A directory got names that the resolver has not seen. They change no old answer, but a new
+    /// request could mean one of them.
+    priv stale: bool
+}
+
+@derive(std.Json)
+priv struct Analysis {
+    order: Vec<u64>
+    affected: Vec<u64>
+    cycles: Vec<Vec<u64>>
+}
+
+@derive(std.Json)
+priv struct Stats {
+    parsed: u64
+    reused: u64
+    strategy: str
+}
+
+@derive(std.Json)
+priv struct SnapshotReply {
+    revision: u64
+    modules: Vec<ModuleRecord>
+    order: Vec<u64>
+    affected: Vec<u64>
+    cycles: Vec<Vec<u64>>
+    stats: Stats
+    @std.Json(omit_empty: true)
+    warnings: Vec<str>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct DeltaReply {
+    delta: bool
+    base_revision: u64
+    revision: u64
+    upserts: Vec<ModuleRecord>
+    removed: Vec<str>
+    affected: Vec<u64>
+    @std.Json(omit_empty: true)
+    module_paths: Option<Vec<str>>
+    @std.Json(omit_empty: true)
+    order: Option<Vec<u64>>
+    @std.Json(omit_empty: true)
+    cycles: Option<Vec<Vec<u64>>>
+    stats: Stats
+    @std.Json(omit_empty: true)
+    warnings: Vec<str>
+}
+
+@derive(std.Json)
+priv struct StatusReply {
+    status: str
+    entry: Option<str>
+    platform: Option<str>
+    explicit: bool
+    revision: Option<u64>
+    modules: u64
+}
+
+/// What changed since the last commit. `fresh` has new stamps for listings whose names that matter
+/// are still the same, by their place in `observed`. `restamped` has new stamps for modules that
+/// turned out to hold the same bytes, by ID.
+priv struct Changes {
+    content: Set<str>
+    structural: bool
+    fresh: Vec<(u64, Stamp)>
+    restamped: Vec<(u64, Stamp)>
+}
+
+/// A graph that is not committed yet.
+priv struct Draft {
+    modules: Vec<Module>
+    ids: Map<str, u64>
+    parsed: u64
+    /// Whether the resolver was asked anything.
+    asked: bool
+}
+
+/// The changes a commit makes, with the IDs of the new graph.
+priv struct Difference {
+    touched: Vec<u64>
+    removed: Vec<str>
+    remapped: bool
+    /// Whether the edges of a module that was there before differ.
+    rewired: bool
+}
+
+priv fn no_graph() -> Graph {
+    Graph {
+        entry: "", platform: "", explicit: false, revision: 0, modules: [], ids: Map.new(), observed: [], order: [], cycles: [],
+    }
+}
+
+pub fn DaemonSession.new(move config: SessionConfig) -> DaemonSession {
+    let resolver = bp_resolver.Session.new(config.extensions, config.closest)
+    let next_revision = std.num.max<u64>(config.first_revision, 1)
+    DaemonSession { config, next_revision, graph: no_graph(), resolver, missed: [], failed: false, stale: false }
+}
+
+/// The last committed revision, or `.None` before the first build that succeeds.
+pub fn DaemonSession.revision(s: DaemonSession) -> Option<u64> {
+    if s.graph.revision == 0 { .None } else { .Some(s.graph.revision) }
+}
+
+/// The real path of each module, by ID.
+pub fn DaemonSession.module_paths(s: DaemonSession) -> Vec<str> { paths_of(s.graph.modules) }
+
+pub fn DaemonSession.modules(s: DaemonSession) -> Vec<ModuleRecord> { records_of(s.graph.modules) }
+
+/// The IDs in import order.
+pub fn DaemonSession.order(s: DaemonSession) -> Vec<u64> { s.graph.order.clone() }
+
+pub fn DaemonSession.cycles(s: DaemonSession) -> Vec<Vec<u64>> { s.graph.cycles.clone() }
+
+/// The active session as JSON. `entry`, `platform` and `revision` are null before the first build.
+pub fn DaemonSession.status_json(s: DaemonSession) -> str {
+    let ready = s.graph.revision != 0
+    std.json.encode(StatusReply {
+        status: "ready",
+        entry: if ready { .Some(s.graph.entry.clone()) } else { .None },
+        platform: if ready { .Some(s.graph.platform.clone()) } else { .None },
+        explicit: s.graph.explicit,
+        revision: s.revision(),
+        modules: s.graph.modules.len(),
+    })
+}
+
+/// Brings the graph up to date and answers it as JSON: the difference if `req.since` is the last
+/// revision, else the whole graph. The revision stays the same when the graph does.
+///
+/// `extract_deps` gets the path and the text of a source file. An error fails the
+/// build. JSON and assets have no imports, and it never sees them. Another entry, platform or `explicit` starts over. If a build fails, the last
+/// graph stays, also when the failed one had another entry.
+pub fn DaemonSession.build(
+    mut s: DaemonSession, req: BuildRequest, extract_deps: (str, str) -> Result<Vec<RawDep>, BuildError>,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { BuildError } {
+    validate(req)?
+    // Files that changed later than this may have changed after they were read. Some file systems
+    // take the time from a clock that is a few milliseconds behind.
+    let started = std.sys.Clock.wall().ns - 10_000_000
+    let same = s.graph.revision != 0 && s.graph.entry == req.entry && s.graph.platform == req.platform
+        && s.graph.explicit == req.explicit
+    if !same { return s.build_cold(req, started, extract_deps)? }
+    // Counts as failed until it is done.
+    for path in req.changed {
+        if !s.missed.contains(path) { s.missed.push(path.clone()) }
+    }
+    let again = s.failed
+    s.failed = true
+    let reply = s.rebuild(req, again, started, extract_deps)?
+    s.missed = []
+    s.failed = false
+    reply
+}
+
+priv fn DaemonSession.build_cold(
+    mut s: DaemonSession, req: BuildRequest, started: i64, extract_deps: (str, str) -> Result<Vec<RawDep>, BuildError>,
+) -> str needs { std.sys.Fs } fails { BuildError } {
+    let resolver = bp_resolver.Session.new(s.config.extensions, s.config.closest)
+    let empty = no_graph()
+    let nothing = Changes { content: Set.new(), structural: true, fresh: [], restamped: [] }
+    let draft = draft_graph(mut resolver, empty, nothing, req, started, extract_deps)?
+    let analysis = analyze(draft.modules, [])?
+    let stats = Stats { parsed: draft.parsed, reused: draft.modules.len() - draft.parsed, strategy: "cold" }
+    let warnings = resolver.take_warnings()
+    s.graph = Graph {
+        entry: req.entry.clone(),
+        platform: req.platform.clone(),
+        explicit: req.explicit,
+        revision: s.take_revision(),
+        observed: if req.explicit { [] } else { observe(mut resolver, started) },
+        modules: std.mem.take(mut draft.modules),
+        ids: std.mem.take(mut draft.ids),
+        order: std.mem.take(mut analysis.order),
+        cycles: std.mem.take(mut analysis.cycles),
+    }
+    s.resolver = resolver
+    s.missed = []
+    s.failed = false
+    s.stale = false
+    snapshot_json(s.graph, [], stats, warnings)
+}
+
+priv fn DaemonSession.take_revision(mut s: DaemonSession) -> u64 {
+    s.next_revision += 1
+    s.next_revision - 1
+}
+
+priv fn DaemonSession.rebuild(
+    mut s: DaemonSession, req: BuildRequest, again: bool, started: i64,
+    extract_deps: (str, str) -> Result<Vec<RawDep>, BuildError>,
+) -> str needs { std.sys.Fs } fails { BuildError } {
+    let base = s.graph.revision
+    let delta = req.since == .Some(base)
+    let changes = find_changes(s.graph, s.missed, started)
+    // The bytes are those of the last commit, so this holds even if the build fails.
+    for item in changes.restamped {
+        s.graph.modules[item.0].stamp = item.1
+        if item.1.modified != -1 { s.graph.modules[item.0].digest = 0 }
+    }
+    if again { changes.structural = true }
+    if changes.fresh.len() > 0 { s.stale = true }
+    if !changes.structural && changes.content.len() == 0 {
+        s.keep_fresh(changes)
+        let stats = Stats { parsed: 0, reused: s.graph.modules.len(), strategy: "unchanged" }
+        if !delta { return snapshot_json(s.graph, [], stats, []) }
+        return std.json.encode(DeltaReply {
+            delta: true, base_revision: base, revision: base, upserts: [], removed: [], affected: [],
+            module_paths: .None, order: .None, cycles: .None, stats, warnings: [],
+        })
+    }
+    if s.stale && !changes.structural { changes.structural = asks_anew(s.graph, changes, started, extract_deps)? }
+    if changes.structural {
+        s.resolver.reset()
+        s.stale = false
+    }
+    let draft = draft_graph(mut s.resolver, s.graph, changes, req, started, extract_deps)?
+    let diff = compare(s.graph, draft, changes)
+    let seeds: Vec<str> = []
+    for id in diff.touched { seeds.push("$id") }
+    let analysis = analyze(draft.modules, seeds)?
+    let strategy: str = if changes.structural { "resolve" } else if diff.rewired { "edges" } else { "content" }
+    let stats = Stats { parsed: draft.parsed, reused: draft.modules.len() - draft.parsed, strategy }
+    let warnings = s.resolver.take_warnings()
+
+    let same_order = analysis.order == s.graph.order
+    let same_cycles = analysis.cycles == s.graph.cycles
+    if diff.touched.len() > 0 || diff.remapped { s.graph.revision = s.take_revision() }
+    if !req.explicit && draft.asked {
+        s.graph.observed = observe(mut s.resolver, started)
+    } else {
+        s.keep_fresh(changes)
+    }
+    s.graph.modules = std.mem.take(mut draft.modules)
+    s.graph.ids = std.mem.take(mut draft.ids)
+    s.graph.order = std.mem.take(mut analysis.order)
+    s.graph.cycles = std.mem.take(mut analysis.cycles)
+    if !delta { return snapshot_json(s.graph, analysis.affected, stats, warnings) }
+
+    let upserts: Vec<ModuleRecord> = []
+    for id in diff.touched { upserts.push(record_of(s.graph.modules[id], id)) }
+    // The numbers in `order` and `cycles` mean something else after the IDs shift.
+    std.json.encode(DeltaReply {
+        delta: true,
+        base_revision: base,
+        revision: s.graph.revision,
+        upserts,
+        removed: diff.removed.clone(),
+        affected: analysis.affected.clone(),
+        module_paths: if diff.remapped { .Some(paths_of(s.graph.modules)) } else { .None },
+        order: if diff.remapped || !same_order { .Some(s.graph.order.clone()) } else { .None },
+        cycles: if diff.remapped || !same_cycles { .Some(s.graph.cycles.clone()) } else { .None },
+        stats,
+        warnings,
+    })
+}
+
+priv fn DaemonSession.keep_fresh(mut s: DaemonSession, changes: Changes) {
+    for item in changes.fresh { s.graph.observed[item.0].stamp = item.1 }
+}
+
+priv fn validate(req: BuildRequest) fails { BuildError } {
+    if !req.entry.starts_with("/") { fail BuildError { message: "Expected absolute file paths" } }
+    for path in req.changed {
+        if !path.starts_with("/") { fail BuildError { message: "Expected absolute file paths" } }
+    }
+    if req.platform.is_empty() { fail BuildError { message: "Invalid platform" } }
+    for i in 0..req.platform.len() {
+        let c = req.platform.byte(i)
+        let word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !word { fail BuildError { message: "Invalid platform" } }
+    }
+}
+
+priv fn stamp_from(stat: std.sys.Stat) -> Stamp {
+    let kind: PathKind = match stat.kind {
+        .File => .File,
+        .Dir => .Dir,
+        .Symlink | .Other => .Other,
+    }
+    Stamp { kind, inode: stat.inode, len: stat.len, modified: stat.modified.ns, changed: stat.changed.ns }
+}
+
+/// The stamp of what stands at `path`. A link counts as `Other`.
+priv fn stamp_at(path: str) -> Stamp needs { std.sys.Fs } {
+    try { stamp_from(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { .. } => Stamp { kind: .Absent } }
+}
+
+/// Marks a stamp that is too young to vouch for what is read after it.
+priv fn guarded(move stamp: Stamp, started: i64) -> Stamp {
+    if stamp.kind != .Absent && stamp.changed >= started { stamp.modified = -1 }
+    stamp
+}
+
+priv fn digest_of(text: str) -> u64 {
+    let bytes: [u8] = text
+    std.hash.xxh64(bytes, 0)
+}
+
+/// The hash that `read_module` would give the file now, or `.None` if it cannot be read.
+priv fn digest_at(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read(path)?
+        .Some(std.hash.xxh64(bytes, 0))
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn link_target(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_link(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The stamp of what stands at `path`, behind any links.
+priv fn stamp_behind(path: str) -> Stamp needs { std.sys.Fs } {
+    try { stamp_from(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?) } catch {
+        std.sys.IoError { .. } => Stamp { kind: .Absent }
+    }
+}
+
+priv fn real_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.resolve(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The module that a package map disables has no file.
+priv fn is_virtual(path: str) -> bool { path.starts_with("\0") }
+
+priv fn is_manifest(path: str) -> bool { path.ends_with("/package.json") }
+
+priv fn find_changes(graph: Graph, hints: Vec<str>, started: i64) -> Changes needs { std.sys.Fs } {
+    let changes = Changes { content: Set.new(), structural: false, fresh: [], restamped: [] }
+    // The entry can be a link that now leads to another file.
+    if !(real_path(graph.entry) is .Some(entry) && entry == graph.modules[0].path) { changes.structural = true }
+    let search = !graph.explicit
+    for hint in hints {
+        let path = bp_resolver.normalize(hint)
+        let kind = stamp_at(path).kind
+        if kind == .Dir { search = true }
+        if kind != .File || is_manifest(path) { changes.structural = true }
+        let .Some(real) = real_path(path) else { continue }
+        if graph.ids.contains(real) {
+            let _ = changes.content.insert(real)
+        } else {
+            changes.structural = true
+        }
+    }
+    if search {
+        for id in 0..graph.modules.len() {
+            let module: view Module = graph.modules[id]
+            if is_virtual(module.path) { continue }
+            let now = stamp_at(module.path)
+            if now == module.stamp { continue }
+            // An uncertain stamp equals no other, so the bytes have to tell.
+            if module.stamp.modified == -1 && now.kind == .File && digest_at(module.path) == .Some(module.digest) {
+                changes.restamped.push((id, guarded(now, started)))
+                continue
+            }
+            let _ = changes.content.insert(module.path.clone())
+            if now.kind != .File || is_manifest(module.path) { changes.structural = true }
+        }
+    }
+    for i in 0..graph.observed.len() {
+        // Everything will be resolved again, so the rest makes no difference.
+        if changes.structural { break }
+        let item: view Observed = graph.observed[i]
+        if item.expect == .Link {
+            if !(link_target(item.path) is .Some(target) && target == item.names) { changes.structural = true }
+            continue
+        }
+        let now = stamp_behind(item.path)
+        let holds = match item.expect {
+            .NoDir => now.kind != .Dir,
+            .Dir => now.kind == .Dir,
+            .File => now.kind == .File,
+            .Manifest => now == item.stamp,
+            .Listing => now == item.stamp || (now.kind == item.stamp.kind && now.inode == item.stamp.inode && same_names(item)),
+            .Link => true,
+        }
+        if !holds {
+            changes.structural = true
+        } else if now != item.stamp && item.expect == .Listing {
+            changes.fresh.push((i, now))
+        }
+    }
+    changes
+}
+
+/// Whether the directory still has the names that answers depend on. Editors that save through a
+/// temporary file change the time of a directory with every save, but not these names.
+priv fn same_names(item: Observed) -> bool needs { std.sys.Fs } {
+    let fields = item.names.split("/")
+    if fields.len() % 2 != 0 { return false }
+    let files = bp_resolver.FileMap.new(.None)
+    for i in 0..fields.len() / 2 {
+        // The resolver could not read a link when it made this digest.
+        if fields[i * 2 + 1] == "0" { return false }
+        let _ = files.index(item.path, fields[i * 2])
+    }
+    let now: str = ""
+    files.observations(mut now)
+    now == "L\t${item.path}\t${item.names}\n"
+}
+
+/// Notes every link on the way to `path` with where it points, also in directories and behind
+/// other links. The resolver only reports where a chain ends, and a link in the middle can be in a
+/// directory that it never lists. `targets` remembers what was already read.
+priv fn observe_links(path: str, started: i64, mut targets: Map<str, Option<str>>, mut out: Vec<Observed>)
+    needs { std.sys.Fs }
+{
+    // The names still to walk, the next one last.
+    let pending: Vec<str> = []
+    push_names(mut pending, path)
+    let at: str = ""
+    let hops: u64 = 0
+    while !pending.is_empty() {
+        let name = pending.pop() catch { NotFound => break }
+        if name.is_empty() || name == "." { continue }
+        if name == ".." {
+            at = std.path.parent(at) ?? ""
+            if at == "/" { at = "" }
+            continue
+        }
+        let next: str = "$at/$name"
+        if !targets.contains(next) {
+            let target = link_target(next)
+            if target is .Some(to) {
+                // A link that is younger than the build may have pointed elsewhere when it was
+                // resolved. No target is empty, so the next build looks again.
+                let fresh = stamp_at(next).changed >= started
+                let names: str = if fresh { "" } else { to.clone() }
+                out.push(Observed { expect: .Link, path: next.clone(), names, stamp: Stamp { kind: .Absent } })
+            }
+            targets.insert(next.clone(), target)
+        }
+        let .Some(target) = targets.get_cloned_str(next) ?? .None else {
+            at = next
+            continue
+        }
+        hops += 1
+        // A cycle. Its links are all noted by now.
+        if hops > std.path.MAX_SYMLINKS { break }
+        if target.starts_with("/") { at = "" }
+        push_names(mut pending, target)
+    }
+}
+
+priv fn push_names(mut pending: Vec<str>, path: str) {
+    let names = path.split("/")
+    for i in 0..names.len() { pending.push(names[names.len() - 1 - i].clone()) }
+}
+
+/// What the answers of the resolver depend on, with the state of each path. It has already changed
+/// if it is newer than `started`, so then the next build has to look again.
+priv fn observe(mut resolver: bp_resolver.Session, started: i64) -> Vec<Observed> needs { std.sys.Fs } {
+    let out: Vec<Observed> = []
+    let targets: Map<str, Option<str>> = Map.new()
+    for line in resolver.observations_text().split("\n") {
+        let row = line.split("\t")
+        if row.len() < 2 { continue }
+        let path = row[1].clone()
+        observe_links(path, started, mut targets, mut out)
+        let expect: Expect = if row[0] == "L" { .Listing }
+            else if is_manifest(path) { .Manifest }
+            else if row[0] == "D" { .Dir }
+            else if row[0] == "F" { .File }
+            else { .NoDir }
+        let names: str = if row.len() > 2 { row[2].clone() } else { "" }
+        let stamp = Stamp { kind: .Absent }
+        // The other expectations follow from the line alone.
+        if expect == .Listing || expect == .Manifest { stamp = guarded(stamp_behind(path), started) }
+        out.push(Observed { expect, path, names, stamp })
+    }
+    out
+}
+
+/// Whether nobody has to look for imports in the file.
+priv fn is_leaf(path: str) -> bool {
+    let dot: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '.' { dot = .Some(i) }
+        if path.byte(i) == '/' { dot = .None }
+    }
+    let .Some(at) = dot else { return false }
+    let extension = std.text.ascii_lower_str(path[at + 1..].clone())
+    match extension {
+        "json" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ttf" | "otf" | "mp3" | "mp4" | "wav" | "pdf" => true,
+        _ => false,
+    }
+}
+
+/// Reads one file and finds its requests. The stamp is older than the text, so a write in between
+/// shows up as a change in the next build. A stamp newer than `started` also gets a hash, because
+/// the next write may not change it.
+priv fn read_module(path: str, started: i64, extract_deps: (str, str) -> Result<Vec<RawDep>, BuildError>) -> Module
+    needs { std.sys.Fs } fails { BuildError }
+{
+    let stamp = guarded(stamp_at(path), started)
+    if stamp.kind != .File { fail BuildError { message: "Cannot read $path" } }
+    if is_leaf(path) {
+        let digest = if stamp.modified == -1 { digest_at(path) ?? 0 } else { 0 }
+        return Module { path: path.clone(), stamp, digest, raw: [], edges: [] }
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail BuildError { message: "Cannot read $path" },
+        std.Malformed { .. } => fail BuildError { message: "$path: Invalid UTF-8" },
+    }
+    let digest = if stamp.modified == -1 { digest_of(text) } else { 0 }
+    Module { path: path.clone(), stamp, digest, raw: extract_deps(path, text)?, edges: [] }
+}
+
+/// The resolver writes its inputs as lines with tabs, which these characters would break.
+priv fn has_control(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 0 || c == '\t' || c == '\n' || c == '\r' { return true }
+    }
+    false
+}
+
+priv fn resolve_edges(mut resolver: bp_resolver.Session, module: Module, platform: str) -> Vec<Edge>
+    needs { std.sys.Fs } fails { BuildError }
+{
+    let edges: Vec<Edge> = []
+    for dep in module.raw {
+        if dep.weak { continue }
+        if dep.request.is_empty() || has_control(dep.request) || has_control(module.path) {
+            fail BuildError { message: "Unsupported control character in module path" }
+        }
+        let found = resolver.resolve("/", module.path, dep.request, platform, dep.mode)
+        let .Some(path) = found else {
+            let message: str = "Cannot resolve '${dep.request}' from ${module.path} ($platform)"
+            for warning in resolver.take_warnings() { message.push("\n$warning") }
+            fail BuildError { message }
+        }
+        edges.push(Edge { path, is_async: dep.is_async })
+    }
+    edges
+}
+
+/// Whether a changed file has other requests than before.
+priv fn asks_anew(
+    old: Graph, changes: Changes, started: i64, extract_deps: (str, str) -> Result<Vec<RawDep>, BuildError>,
+) -> bool
+    needs { std.sys.Fs } fails { BuildError }
+{
+    for path in changes.content.items_view() {
+        let .Some(id) = old.ids.get_cloned_str(path) else { continue }
+        if read_module(path, started, extract_deps)?.raw != old.modules[id].raw { return true }
+    }
+    false
+}
+
+/// Walks the graph from the entry, breadth first, and numbers modules as it finds them. Whatever did
+/// not change comes from `old`.
+priv fn draft_graph(
+    mut resolver: bp_resolver.Session, old: Graph, changes: Changes, req: BuildRequest, started: i64,
+    extract_deps: (str, str) -> Result<Vec<RawDep>, BuildError>,
+) -> Draft needs { std.sys.Fs } fails { BuildError } {
+    let .Some(entry) = real_path(req.entry) else { fail BuildError { message: "Cannot read ${req.entry}" } }
+    let draft = Draft { modules: [], ids: Map.new(), parsed: 0, asked: false }
+    let queue: Vec<str> = [entry.clone()]
+    draft.ids.insert(entry, 0)
+    let next: u64 = 0
+    while next < queue.len() {
+        let path = queue[next].clone()
+        next += 1
+        let known = old.ids.get_cloned_str(path)
+        let module = if is_virtual(path) {
+            Module { path: path.clone(), stamp: Stamp { kind: .Absent }, digest: 0, raw: [], edges: [] }
+        } else if known is .Some(id) && !changes.content.contains(path) {
+            old.modules[id].clone()
+        } else {
+            draft.parsed += 1
+            read_module(path, started, extract_deps)?
+        }
+        if !changes.structural && known is .Some(id) && old.modules[id].raw == module.raw {
+            module.edges = old.modules[id].edges.clone()
+        } else if module.raw.len() > 0 {
+            draft.asked = true
+            module.edges = resolve_edges(mut resolver, module, req.platform)?
+        }
+        for edge in module.edges {
+            if !draft.ids.contains(edge.path) {
+                draft.ids.insert(edge.path.clone(), queue.len())
+                queue.push(edge.path.clone())
+            }
+        }
+        draft.modules.push(module)
+    }
+    draft
+}
+
+priv fn compare(old: Graph, draft: Draft, changes: Changes) -> Difference {
+    let diff = Difference { touched: [], removed: [], remapped: old.modules.len() != draft.modules.len(), rewired: false }
+    for id in 0..draft.modules.len() {
+        let module: view Module = draft.modules[id]
+        let before = old.ids.get_cloned_str(module.path)
+        if before != .Some(id) { diff.remapped = true }
+        let rewired = before is .Some(at) && old.modules[at].edges != module.edges
+        if rewired { diff.rewired = true }
+        if rewired || before.is_none() || changes.content.contains(module.path) { diff.touched.push(id) }
+    }
+    for module in old.modules {
+        if !draft.ids.contains(module.path) { diff.removed.push(module.path.clone()) }
+    }
+    diff
+}
+
+/// Import order, cycles, and the modules that `changes` affect.
+priv fn analyze(modules: Vec<Module>, changes: Vec<str>) -> Analysis fails { BuildError } {
+    let ids: Map<str, u64> = Map.with_capacity(modules.len())
+    for id in 0..modules.len() { ids.insert(modules[id].path.clone(), id) }
+    let text: str = ""
+    for id in 0..modules.len() {
+        text.push("$id\t\n")
+        for edge in modules[id].edges {
+            let .Some(to) = ids.get_cloned_str(edge.path) else { fail BuildError { message: "Missing module ${edge.path}" } }
+            text.push("$id\t$to\n")
+        }
+    }
+    let .Some(answer) = bp_graph.analyze_text(text, changes) else { fail BuildError { message: "Invalid module graph" } }
+    try { std.json.decode<Analysis>(answer)? } catch {
+        std.json.Bad { .. } => fail BuildError { message: "Invalid module graph" }
+    }
+}
+
+priv fn paths_of(modules: Vec<Module>) -> Vec<str> {
+    let out: Vec<str> = []
+    for module in modules { out.push(module.path.clone()) }
+    out
+}
+
+priv fn record_of(module: Module, id: u64) -> ModuleRecord {
+    let record = ModuleRecord { id, path: module.path.clone(), deps: [], async_deps: [] }
+    for edge in module.edges {
+        if edge.is_async { record.async_deps.push(edge.path.clone()) } else { record.deps.push(edge.path.clone()) }
+    }
+    record
+}
+
+priv fn records_of(modules: Vec<Module>) -> Vec<ModuleRecord> {
+    let out: Vec<ModuleRecord> = []
+    for id in 0..modules.len() { out.push(record_of(modules[id], id)) }
+    out
+}
+
+priv fn snapshot_json(graph: Graph, affected: Vec<u64>, stats: Stats, warnings: Vec<str>) -> str {
+    std.json.encode(SnapshotReply {
+        revision: graph.revision,
+        modules: records_of(graph.modules),
+        order: graph.order.clone(),
+        affected: affected.clone(),
+        cycles: graph.cycles.clone(),
+        stats: stats.clone(),
+        warnings: warnings.clone(),
+    })
+}

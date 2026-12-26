@@ -1,0 +1,10 @@
+/// Watching and incremental rebuilds. Port of Rattlepack's `graph/watch.cjs`, `graph/incremental.cjs`
+/// and `graph/daemon.cjs`:
+///
+/// - `watcher.blood`: what changed below one project root.
+/// - `session.blood`: a module graph that is rebuilt from what changed.
+/// - `daemon.blood`: that graph behind a Unix domain socket.
+namespace bp_watch
+
+/// Failures that say in one message why a graph could not be built.
+pub struct BuildError { pub message: str }

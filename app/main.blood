@@ -1,5 +1,6 @@
 /// Native CLI entrypoint for Bloodpack. Wire-compatible with Rattlepack's native binary
-/// (`resolve`, `batch`, `stream`, `observe`, `watch-stream`, `graph-core`, `link`, `check`).
+/// (`resolve`, `batch`, `stream`, `observe`, `watch-stream`, `graph-core`, `link`, `check`)
+/// plus Phase 2 native commands (`extract`, `watch`, `daemon`, `serve`).
 namespace bloodpack
 
 /// Maximum size of a single `check` input table header+body (256 MiB) to guard against
@@ -339,17 +340,382 @@ priv fn run_resolve(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host } {
     }
 }
 
+priv fn extract_raw_deps(path: str, source: str) -> Result<Vec<bp_watch.RawDep>, bp_watch.BuildError> {
+    let res = bp_extract.extract(source, path)
+    let out: Vec<bp_watch.RawDep> = []
+    for edge in res.edges {
+        let mode: str = match edge.mode {
+            .Import => "import",
+            .Require => "require",
+        }
+        out.push(bp_watch.RawDep {
+            request: edge.request.clone(),
+            is_async: edge.is_async,
+            weak: edge.weak,
+            mode,
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn parse_u64_arg(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if n > (std.u64.MAX - d) / 10 { return .None }
+        n = n * 10 + d
+    }
+    .Some(n)
+}
+
+priv fn run_extract(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("Usage: bloodpack extract FILE | - [--filename NAME]")
+        return 2
+    }
+    let filename: str = args[1].clone()
+    let source: str = if args[1] == "-" {
+        if args.len() >= 4 && args[2] == "--filename" {
+            filename = args[3].clone()
+        } else {
+            filename = "stdin.js"
+        }
+        let .Ok(bytes) = (try std.sys.Stdio.read_all_bytes(std.u64.MAX)) else { return 1 }
+        let .Ok(text) = (try bytes.to_str()) else { return 1 }
+        text
+    } else {
+        let got: Option<str> = try std.sys.Fs.read_text(args[1])
+        let .Some(text) = got else {
+            std.sys.Stdio.eprintln("Cannot read ${args[1]}")
+            return 2
+        }
+        text
+    }
+    let json = bp_extract.extract_json(source, filename)
+    let .Ok(_) = (try write_line(json)) else { return 1 }
+    0
+}
+
+priv fn run_watch(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("Usage: bloodpack watch ROOT [--coalesce-ms N]")
+        return 2
+    }
+    let coalesce: u32 = 30
+    let i: u64 = 2
+    while i < args.len() {
+        if args[i] == "--coalesce-ms" && i + 1 < args.len() {
+            let .Some(v) = parse_u64_arg(args[i + 1]) else {
+                std.sys.Stdio.eprintln("Invalid --coalesce-ms value")
+                return 2
+            }
+            if v > 60_000 {
+                std.sys.Stdio.eprintln("--coalesce-ms must be <= 60000")
+                return 2
+            }
+            coalesce = v.to_u32()
+            i += 2
+        } else {
+            std.sys.Stdio.eprintln("Unknown option: ${args[i]}")
+            return 2
+        }
+    }
+    let cfg = bp_watch.WatcherConfig { root: args[1].clone(), coalesce_ms: coalesce }
+    let .Ok(watcher) = (try bp_watch.ProjectWatcher.open(cfg)) else {
+        std.sys.Stdio.eprintln("Cannot watch ${args[1]}")
+        return 1
+    }
+    defer bp_watch.ProjectWatcher.close(move watcher)
+    let .Ok(_) = (try write_line("{\"ready\":true}")) else { return 1 }
+    while true {
+        let .Ok(changes) = (try watcher.poll_changes(250)) else {
+            return 1
+        }
+        for c in changes {
+            let .Ok(_) = (try write_line(bp_watch.format_change_json(c))) else { return 0 }
+        }
+    }
+    0
+}
+
+@derive(std.Json)
+priv struct DaemonBuildWire {
+    op: str
+    entry: str
+    platform: str
+    since: Option<u64>
+    changed: Vec<str>
+    explicit: bool
+}
+
+priv fn run_daemon(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("Usage: bloodpack daemon serve|build|status|stop --socket PATH ...")
+        return 2
+    }
+    let sub = args[1]
+    if sub == "serve" {
+        let socket: str = ""
+        let i: u64 = 2
+        while i < args.len() {
+            if args[i] == "--socket" && i + 1 < args.len() {
+                socket = args[i + 1].clone()
+                i += 2
+            } else {
+                std.sys.Stdio.eprintln("Unknown option: ${args[i]}")
+                return 2
+            }
+        }
+        if socket.is_empty() {
+            std.sys.Stdio.eprintln("Missing --socket PATH")
+            return 2
+        }
+        let .Ok(daemon) = (try bp_watch.Daemon.bind(socket, bp_watch.DaemonConfig {})) else {
+            std.sys.Stdio.eprintln("Cannot bind daemon socket ${socket}")
+            return 1
+        }
+        defer bp_watch.Daemon.close(move daemon)
+        let .Ok(_) = (try write_line("ready")) else { return 1 }
+        let .Ok(_) = (try daemon.run(extract_raw_deps)) else { return 1 }
+        return 0
+    }
+    if sub == "status" || sub == "stop" {
+        let socket: str = ""
+        let i: u64 = 2
+        while i < args.len() {
+            if args[i] == "--socket" && i + 1 < args.len() {
+                socket = args[i + 1].clone()
+                i += 2
+            } else {
+                std.sys.Stdio.eprintln("Unknown option: ${args[i]}")
+                return 2
+            }
+        }
+        if socket.is_empty() {
+            std.sys.Stdio.eprintln("Missing --socket PATH")
+            return 2
+        }
+        let req = "{\"op\":\"${sub}\"}"
+        let .Ok(reply) = (try bp_watch.request_unix(socket, req)) else {
+            std.sys.Stdio.eprintln("Daemon request failed on ${socket}")
+            return 1
+        }
+        let .Ok(_) = (try write_line(reply)) else { return 1 }
+        return 0
+    }
+    if sub == "build" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("Usage: bloodpack daemon build ENTRY --socket PATH [--platform ios|android] [--since REV] [--changed PATH]... [--explicit]")
+            return 2
+        }
+        let raw_entry = args[2]
+        let entry: str = if raw_entry.starts_with("/") {
+            raw_entry.clone()
+        } else {
+            bp_resolver.normalize("${cwd}/${raw_entry}")
+        }
+        let socket: str = ""
+        let platform: str = "ios"
+        let since: Option<u64> = .None
+        let changed: Vec<str> = []
+        let explicit: bool = false
+        let i: u64 = 3
+        while i < args.len() {
+            if args[i] == "--socket" && i + 1 < args.len() {
+                socket = args[i + 1].clone()
+                i += 2
+            } else if args[i] == "--platform" && i + 1 < args.len() {
+                platform = args[i + 1].clone()
+                i += 2
+            } else if args[i] == "--since" && i + 1 < args.len() {
+                let .Some(rev) = parse_u64_arg(args[i + 1]) else {
+                    std.sys.Stdio.eprintln("Invalid --since revision")
+                    return 2
+                }
+                since = .Some(rev)
+                i += 2
+            } else if args[i] == "--changed" && i + 1 < args.len() {
+                let raw_c = args[i + 1]
+                let cpath: str = if raw_c.starts_with("/") {
+                    raw_c.clone()
+                } else {
+                    bp_resolver.normalize("${cwd}/${raw_c}")
+                }
+                changed.push(move cpath)
+                i += 2
+            } else if args[i] == "--explicit" {
+                explicit = true
+                i += 1
+            } else {
+                std.sys.Stdio.eprintln("Unknown option: ${args[i]}")
+                return 2
+            }
+        }
+        if socket.is_empty() {
+            std.sys.Stdio.eprintln("Missing --socket PATH")
+            return 2
+        }
+        let req = std.json.encode(DaemonBuildWire {
+            op: "build",
+            entry,
+            platform,
+            since,
+            changed,
+            explicit,
+        })
+        let .Ok(reply) = (try bp_watch.request_unix(socket, req)) else {
+            std.sys.Stdio.eprintln("Daemon build request failed on ${socket}")
+            return 1
+        }
+        let .Ok(_) = (try write_line(reply)) else { return 1 }
+        return 0
+    }
+    std.sys.Stdio.eprintln("Unknown daemon subcommand: ${sub}")
+    2
+}
+
+priv fn run_serve(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host, std.os.Libc } {
+    let root: str = cwd.clone()
+    let host: str = "127.0.0.1"
+    let port: u16 = 8081
+    let entry: Option<str> = .None
+    let platform: str = "ios"
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--root" && i + 1 < args.len() {
+            root = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--host" && i + 1 < args.len() {
+            host = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--lan" {
+            host = "0.0.0.0"
+            i += 1
+        } else if args[i] == "--port" && i + 1 < args.len() {
+            let .Some(p) = parse_u64_arg(args[i + 1]) else {
+                std.sys.Stdio.eprintln("Invalid --port value")
+                return 2
+            }
+            if p > 65535 {
+                std.sys.Stdio.eprintln("--port must be 0..65535")
+                return 2
+            }
+            port = p.to_u16()
+            i += 2
+        } else if args[i] == "--entry" && i + 1 < args.len() {
+            entry = .Some(args[i + 1].clone())
+            i += 2
+        } else if args[i] == "--platform" && i + 1 < args.len() {
+            platform = args[i + 1].clone()
+            i += 2
+        } else {
+            std.sys.Stdio.eprintln("Unknown option: ${args[i]}")
+            return 2
+        }
+    }
+    let .Ok(resolved_root) = (try std.sys.Fs.resolve(root)) else {
+        std.sys.Stdio.eprintln("Cannot resolve root ${root}")
+        return 1
+    }
+    let cfg = bp_hmr.ServerConfig {
+        host: host.clone(),
+        port,
+        project_root: resolved_root.clone(),
+        main_entry: entry.clone(),
+    }
+    let .Ok(server) = (try bp_hmr.HmrServer.bind(move cfg)) else {
+        std.sys.Stdio.eprintln("Cannot bind HMR server on ${host}:${port}")
+        return 1
+    }
+    defer bp_hmr.HmrServer.close(move server)
+    let bound = server.bound_port()
+    let .Ok(watcher) = (try bp_watch.ProjectWatcher.open(bp_watch.WatcherConfig { root: resolved_root.clone() })) else {
+        std.sys.Stdio.eprintln("Cannot watch ${resolved_root}")
+        return 1
+    }
+    defer bp_watch.ProjectWatcher.close(move watcher)
+    let session = bp_watch.DaemonSession.new(bp_watch.SessionConfig {})
+    if entry is .Some(entry_rel) {
+        let abs_entry = bp_resolver.normalize("${resolved_root}/${entry_rel}")
+        let req = bp_watch.BuildRequest { entry: abs_entry, platform: platform.clone() }
+        match (try session.build(req, extract_raw_deps)) {
+            .Ok(snapshot) => {
+                if session.revision() is .Some(r) {
+                    server.store.set_bundle(platform, entry_rel, move snapshot, "{}", "${r}")
+                }
+            }
+            .Err(bp_watch.BuildError { message }) => {
+                let _ = server.publish_error(platform, entry_rel, "BuildError", message)
+            }
+        }
+    }
+    let .Ok(_) = (try write_line("{\"ready\":true,\"host\":\"${host}\",\"port\":${bound},\"root\":\"${resolved_root}\"}")) else {
+        return 1
+    }
+    while true {
+        let .Ok(_) = (try server.step(50)) else { return 1 }
+        let .Ok(changes) = (try watcher.poll_changes(10)) else {
+            return 1
+        }
+        if !changes.is_empty() && entry is .Some(entry_rel) {
+            let prev_rev = session.revision()
+            let changed_paths: Vec<str> = []
+            let had_overflow = false
+            for c in changes {
+                if c.kind == .Overflow {
+                    had_overflow = true
+                } else {
+                    changed_paths.push(c.path.clone())
+                }
+            }
+            let abs_entry = bp_resolver.normalize("${resolved_root}/${entry_rel}")
+            let req = bp_watch.BuildRequest {
+                entry: abs_entry,
+                platform: platform.clone(),
+                since: prev_rev,
+                changed: if had_overflow { [] } else { move changed_paths },
+                explicit: !had_overflow,
+            }
+            match (try session.build(req, extract_raw_deps)) {
+                .Ok(delta_or_snap) => {
+                    let next_rev = session.revision()
+                    if next_rev != prev_rev && next_rev is .Some(nr) {
+                        let rev_s = "${nr}"
+                        let base_s: str = match prev_rev {
+                            .Some(pr) => "${pr}",
+                            .None => "0",
+                        }
+                        server.store.set_bundle(platform, entry_rel, delta_or_snap.clone(), "{}", rev_s)
+                        let _ = server.publish_update(platform, entry_rel, base_s, rev_s, "[]", "[${delta_or_snap}]", "[]")
+                    }
+                }
+                .Err(bp_watch.BuildError { message }) => {
+                    let _ = server.publish_error(platform, entry_rel, "BuildError", message)
+                }
+            }
+        }
+    }
+    0
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
     if args.len() == 0 {
-        std.sys.Stdio.eprintln("Usage: bloodpack resolve REQUEST --from FILE --platform PLATFORM [--import] | batch FILE [--profile]")
+        std.sys.Stdio.eprintln("Usage: bloodpack resolve|batch|stream|observe|watch-stream|graph-core|link|check|extract|watch|daemon|serve ...")
         return 2
     }
     let cmd = args[0]
     if args.len() == 1 && cmd == "check" { return run_check() }
     if args.len() == 1 && cmd == "link" { return run_link() }
     if cmd == "graph-core" { return run_graph_core(args) }
+    if cmd == "extract" { return run_extract(args) }
+    if cmd == "watch" { return provide { std.os.Libc } { run_watch(args) } }
     let .Ok(cwd) = (try std.sys.Fs.resolve(".")) else { return 1 }
+    if cmd == "daemon" { return run_daemon(args, cwd) }
+    if cmd == "serve" { return provide { std.os.Libc } { run_serve(args, cwd) } }
     let closest = args.len() == 3 && args[2] == "closest"
     let is_stream = (args.len() <= 2 || closest)
         && (cmd == "stream" || cmd == "observe" || cmd == "watch-stream")
