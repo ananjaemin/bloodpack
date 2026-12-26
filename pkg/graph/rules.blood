@@ -1,0 +1,79 @@
+/// Small total decisions shared by the graph traversals, the bundle layout and the resolver.
+/// Port of Rattlepack's `src/graph_rules.rt`, with its specifications as runtime contracts.
+namespace bp_graph
+
+/// A nonempty strongly connected component contains a cycle exactly when it has several vertices,
+/// or its only vertex imports itself.
+pub fn cyclic(size: u64, self_loop: bool) -> bool
+    ensures { r => r == (size > 1 || self_loop) }
+{
+    size > 1 || self_loop
+}
+
+/// Extends the dense ID range `0..count` just enough to include `id`, without overflowing even at
+/// `std.u64.MAX`. Zero rejects an ID outside `0..limit`.
+pub fn extend(count: u64, id: u64, limit: u64) -> u64
+    ensures { r => if id >= limit { r == 0 } else { r > id && r >= count && (r == count || r - 1 == id) } }
+{
+    if id >= limit {
+        0
+    } else if id < count {
+        count
+    } else {
+        id + 1
+    }
+}
+
+/// Takes the bit and reports whether it was still set. Claim at discovery, before scheduling the
+/// child: the same bit never returns true twice without a reset.
+pub fn claim(mut available: bool) -> bool {
+    let was = available
+    available = false
+    was
+}
+
+/// Advances a traversal cursor or an output byte offset within `limit`. Zero reports an advance
+/// that would cross the bound, so it is ambiguous only when `start` and `width` are both zero.
+pub fn advance(start: u64, width: u64, limit: u64) -> u64
+    requires start <= limit
+    ensures { r => r <= limit && (if width <= limit - start { r == start + width } else { r == 0 }) }
+{
+    if width > limit - start {
+        0
+    } else {
+        start + width
+    }
+}
+
+/// Whether the resolver goes on to try suffixes. A directory entry alone is not an exact hit: the
+/// caller has checked for a regular file and canonicalized it first.
+pub fn try_suffixes(exact_hit: bool) -> bool
+    ensures { r => r != exact_hit }
+{
+    !exact_hit
+}
+
+/// Whether every question the resolver asked about a changed path still has the same answer. A file
+/// only has to remain one. A directory has to be the same one, where the resolver finds the same
+/// names. Nothing else may change.
+///
+/// - `file`, `listing`, `probe`: how the resolver looked at the path.
+/// - `is_file`, `same_directory`, `same_names`: what is true of the path now.
+pub fn same_answers(
+    file: bool,
+    listing: bool,
+    probe: bool,
+    is_file: bool,
+    same_directory: bool,
+    same_names: bool,
+) -> bool
+    ensures { r => !r || (if file { is_file } else { same_directory && (!listing || same_names) && (listing || probe) }) }
+{
+    if file {
+        is_file
+    } else if listing {
+        same_directory && same_names
+    } else {
+        probe && same_directory
+    }
+}

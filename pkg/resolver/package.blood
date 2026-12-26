@@ -1,0 +1,6 @@
+Package {
+    name: "bp_resolver"
+    deps: [
+        Dep { name: "bp_graph" }
+    ]
+}

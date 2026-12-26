@@ -1,0 +1,107 @@
+/// Bundle layout planning. Port of Rattlepack's `src/linker.rt` and `src/link.rt`. Only numbers
+/// cross these functions, so the time does not depend on how much code the app has; the caller
+/// copies the code.
+namespace bp_graph
+
+/// The largest offset a plan may hold: JavaScript stores offsets in a `Uint32Array`.
+priv const OFFSET_LIMIT: u64 = 4_294_967_295
+
+/// Whether a bundle has every module once and a module for every reference: `modules` is strictly
+/// ascending and holds every one of `references`. The caller sorts both lists. If it did not, this
+/// can only refuse too much.
+pub fn linked(modules: [i64], references: [i64]) -> bool {
+    for i in 1..modules.len() {
+        if modules[i - 1] >= modules[i] { return false }
+    }
+    let at: u64 = 0
+    let next: u64 = 0
+    while next < references.len() {
+        if at == modules.len() || references[next] < modules[at] { return false }
+        if modules[at] == references[next] {
+            next += 1
+        } else {
+            at += 1
+        }
+    }
+    true
+}
+
+/// Plans the module order of a bundle. Line 1 of `input` has every ID the bundle refers to and
+/// line 2 has the modules, both separated by single spaces. The answer is every module once, in the
+/// order of the bundle, one per line.
+///
+/// `.None` unless there are exactly two nonempty lines of IDs, no module is repeated, and no
+/// reference is missing.
+pub fn order_bundle(input: str) -> Option<str> {
+    let at: u64 = 0
+    if at >= input.len() { return .None }
+    let (first_start, first_end) = next_line(input, mut at)
+    if at >= input.len() { return .None }
+    let (second_start, second_end) = next_line(input, mut at)
+    if at < input.len() { return .None }
+    let .Some(references) = sorted_ids(input[first_start..first_end]) else { return .None }
+    let .Some(modules) = sorted_ids(input[second_start..second_end]) else { return .None }
+    if !linked(modules, references) { return .None }
+    let out: str = ""
+    for id in modules {
+        out.push_i64(id)
+        out.push("\n")
+    }
+    .Some(out)
+}
+
+priv fn sorted_ids(line: str) -> Option<Vec<i64>> {
+    let ids: Vec<i64> = []
+    let start: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(line, start, line.len(), ' ')
+        let .Some(id) = (try std.num.parse_i64(line[start..end])).ok() else { return .None }
+        ids.push(id)
+        if end == line.len() { break }
+        start = end + 1
+    }
+    ids.sort()
+    .Some(ids)
+}
+
+/// Plans where edited ranges land in the new byte buffer. Watch edits are nonoverlapping ranges of
+/// the previous buffer, so only offsets are planned here and the application never crosses the pipe.
+///
+/// `row` is `patch-v1<TAB>LEN` followed by `<TAB>START<TAB>END<TAB>WIDTH` for each edit: bytes
+/// `START..END` of the old buffer become `WIDTH` bytes. The first field is the caller's dispatch tag
+/// and is not read. The answer is `[at, .., total]`: the new offset of each replacement, then the new
+/// length.
+///
+/// `.None` when there is no edit, a field is missing or malformed, the ranges are empty, unordered,
+/// overlapping or past `LEN`, a `WIDTH` is zero, the new buffer would be empty, or `LEN` or a new
+/// offset passes 4294967295.
+pub fn patch_plan(row: str) -> Option<str> {
+    let parts = row.split("\t")
+    // A tag, a length and at least one edit of three fields.
+    if parts.len() < 5 || (parts.len() - 2) % 3 != 0 { return .None }
+    let .Some(len) = parse_id(parts[1]) else { return .None }
+    if len > OFFSET_LIMIT { return .None }
+    let cursor: u64 = 0
+    let written: u64 = 0
+    let out: str = "["
+    for edit in 0..(parts.len() - 2) / 3 {
+        let field = 2 + edit * 3
+        let .Some(start) = parse_id(parts[field]) else { return .None }
+        let .Some(end) = parse_id(parts[field + 1]) else { return .None }
+        let .Some(width) = parse_id(parts[field + 2]) else { return .None }
+        if start < cursor || end <= start || end > len || width == 0 { return .None }
+        let gap = start - cursor
+        let at = advance(written, gap, OFFSET_LIMIT)
+        if at == 0 && gap != 0 { return .None }
+        written = advance(at, width, OFFSET_LIMIT)
+        if written == 0 { return .None }
+        out.push_u64(at)
+        out.push(", ")
+        cursor = end
+    }
+    let total = advance(written, len - cursor, OFFSET_LIMIT)
+    if total == 0 { return .None }
+    out.push_u64(total)
+    out.push("]")
+    .Some(out)
+}

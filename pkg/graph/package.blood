@@ -1,0 +1,7 @@
+Package {
+    name: "bp_graph"
+    caps: []
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

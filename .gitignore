@@ -1,0 +1,6 @@
+target/
+.blood/
+*.dSYM/
+bloodpack
+node_modules/
+.DS_Store

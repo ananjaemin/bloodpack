@@ -1,0 +1,191 @@
+/// One immutable snapshot of the file system per batch. It only lists the directories that source
+/// candidates touch, and never follows the links of packages recursively.
+namespace bp_resolver
+
+const EXTENSIONS: str = "js,jsx,json,ts,tsx"
+
+@derive(Copy)
+priv struct Leaf {
+    kind: std.sys.FileKind
+    digest: u64
+}
+
+/// The names in a directory, and the stems that answers depend on.
+priv struct Listing {
+    names: Map<str, Leaf>
+    probed: Names
+}
+
+pub struct FileMap {
+    extensions: Vec<str>
+    listings: Map<str, Listing>
+    directories: Map<str, bool>
+    /// The real path of each name that was found, or `.None` when it is no file.
+    paths: Map<str, Option<str>>
+    /// The answer for each base, by platform.
+    answers: Map<str, Map<str, Option<str>>>
+    /// The real path of each directory with a source file.
+    reals: Map<str, Option<str>>
+    scans: u64
+    index_us: u64
+}
+
+/// `extensions` replaces the list, separated by commas and in search order.
+pub fn FileMap.new(extensions: Option<str>) -> FileMap {
+    FileMap.with_extensions((extensions ?? EXTENSIONS).split(","))
+}
+
+priv fn FileMap.with_extensions(move extensions: Vec<str>) -> FileMap {
+    FileMap {
+        extensions,
+        listings: Map.new(),
+        directories: Map.new(),
+        paths: Map.new(),
+        answers: Map.new(),
+        reals: Map.new(),
+        scans: 0,
+        index_us: 0,
+    }
+}
+
+/// An empty snapshot with the same extensions.
+pub fn FileMap.fresh(files: FileMap) -> FileMap { FileMap.with_extensions(files.extensions.clone()) }
+
+/// What stands at `path`, behind any links.
+priv fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind) } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Appends the inputs of the resolver, one per line, with the search roots that were absent.
+/// Creation of a candidate with a higher priority must invalidate an old answer. `F` is a file,
+/// `D` a directory, `L` a directory with the names it looked for, and `N` neither.
+pub fn FileMap.observations(files: FileMap, mut out: str) needs { std.sys.Fs } {
+    files.listings.for_each { dir, listing =>
+        let seen = listing.probed.clone()
+        listing.names.for_each { name, leaf => seen.add(name, leaf.digest) }
+        out.push("L\t$dir\t${seen.text()}\n")
+    }
+    files.directories.for_each { path, found =>
+        if !files.listings.contains_str(path) {
+            out.push(if found { "D\t" } else { "N\t" })
+            out.push("$path\n")
+        }
+    }
+    files.paths.for_each { path, real =>
+        out.push(if real.is_some() { "F\t" } else if kind_at(path) is .Some(.Dir) { "D\t" } else { "N\t" })
+        out.push("$path\n")
+    }
+}
+
+pub fn FileMap.is_dir(mut files: FileMap, path: str) -> bool needs { std.sys.Fs } {
+    if files.directories.get_cloned_str(path) is .Some(found) { return found }
+    let found = kind_at(path) is .Some(.Dir)
+    files.directories.insert(path.clone(), found)
+    found
+}
+
+/// Reads a directory once, and notes that an answer depends on the names that begin with `stem`.
+/// Answers its place in `listings`.
+pub fn FileMap.index(mut files: FileMap, dir: str, stem: str) -> u64 needs { std.sys.Fs } {
+    if files.listings.index_of_str_opt(dir) is .Some(at) {
+        files.listings.with_value_mut(at) { mut listing => listing.probed.probe(stem) }
+        return at
+    }
+    let start = std.perf.now_ns()
+    files.scans += 1
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+    let names: Map<str, Leaf> = Map.with_capacity(entries.len())
+    for entry in entries {
+        names.insert(entry.name.clone(), Leaf { kind: entry.kind, digest: entry_digest(dir, entry) })
+    }
+    let probed = Names.new()
+    probed.probe(stem)
+    let at = files.listings.put(dir.clone(), Listing { names, probed })
+    files.index_us += (std.perf.now_ns() - start) / 1000
+    at
+}
+
+/// `path` behind any links. On macOS `Fs.resolve` keeps the letter case of its argument and of link
+/// texts (anomalyco/blood#6049), so a directory that a request or a link spells in another case
+/// keeps that spelling, and its files get a second path. Rattlepack answers the same. The names in
+/// a listing are exact, so this never concerns the leaf of a file that is no link.
+priv fn resolved(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.resolve(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The real path of a directory. Its files share it.
+priv fn real_dir(mut files: FileMap, dir: str) -> Option<str> needs { std.sys.Fs } {
+    if files.reals.get_view_str(dir) is .Some(known) { return known.to_owned() }
+    let real = resolved(dir)
+    files.reals.insert(dir.clone(), real.clone())
+    real
+}
+
+/// The real path of the listed name `leaf`, unless it is a directory or a broken link.
+priv fn real_file(mut files: FileMap, at: u64, dir: str, leaf: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    if files.paths.get_view_str(path) is .Some(known) { return known.to_owned() }
+    let real: Option<str> = .None
+    if kind_at(path) is .Some(.File) {
+        let link = files.listings.values_view()[at].names.get_cloned_str(leaf) is .Some(found) && found.kind is .Symlink
+        real = if link { resolved(path) } else { real_leaf(mut files, dir, leaf) }
+    }
+    files.paths.insert(path.clone(), real.clone())
+    real
+}
+
+/// Only the directory of a plain file can have links.
+priv fn real_leaf(mut files: FileMap, dir: str, leaf: str) -> Option<str> needs { std.sys.Fs } {
+    .Some(join_path(real_dir(mut files, dir)?, leaf))
+}
+
+/// The file that `base` names, exactly or with a platform and an extension. A name with a higher
+/// priority can be a directory or a broken link, and then the next one gets its turn.
+pub fn FileMap.source(mut files: FileMap, base: str, platform: str) -> Option<str> needs { std.sys.Fs } {
+    let table = files.answers.ensure_str(platform, Map.new())
+    if files.answers.values_view()[table].get_view_str(base) is .Some(known) { return known.to_owned() }
+    let found = search(mut files, base, platform)
+    files.answers.with_value_mut(table) { mut known => known.insert(base.clone(), found.clone()) }
+    found
+}
+
+priv fn search(mut files: FileMap, base: str, platform: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = parent_path(base)?
+    let stem = file_name(base)?
+    let at = files.index(dir, stem)
+    if files.listings.values_view()[at].names.contains_str(stem) {
+        if real_file(mut files, at, dir, stem, base) is .Some(file) { return .Some(file) }
+    }
+    let suffixes: Vec<str> = [platform.clone(), "native", ""]
+    for i in 0..files.extensions.len() {
+        for suffix in suffixes {
+            let name = with_suffix(stem, suffix, files.extensions[i])
+            if !files.listings.values_view()[at].names.contains_str(name) { continue }
+            if real_file(mut files, at, dir, name, join_path(dir, name)) is .Some(file) { return .Some(file) }
+        }
+    }
+    .None
+}
+
+/// `button.ios.js`, or `button.js` for an empty suffix.
+priv fn with_suffix(stem: str, suffix: str, extension: str) -> str {
+    let out: str = stem.clone()
+    out.push(".")
+    if !suffix.is_empty() {
+        out.push(suffix)
+        out.push(".")
+    }
+    out.push(extension)
+    out
+}
+
+/// The real path of the file at `path`. The spelling matters even where the disk ignores case.
+pub fn FileMap.file(mut files: FileMap, path: str) -> Option<str> needs { std.sys.Fs } {
+    if files.paths.get_view_str(path) is .Some(known) { return known.to_owned() }
+    let dir = parent_path(path)?
+    let leaf = file_name(path)?
+    let at = files.index(dir, leaf)
+    if !files.listings.values_view()[at].names.contains_str(leaf) { return .None }
+    real_file(mut files, at, dir, leaf, path)
+}

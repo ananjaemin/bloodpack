@@ -1,0 +1,8 @@
+Package {
+    name: "bloodpack"
+    entry: "bloodpack.main"
+    deps: [
+        Dep { name: "bp_graph" }
+        Dep { name: "bp_resolver" }
+    ]
+}

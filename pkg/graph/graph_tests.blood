@@ -1,0 +1,582 @@
+/// Contracts for `bp_graph`: the cases of Rattlepack's `test/graph-core.test.cjs`, a seeded
+/// differential test against an independent closure oracle, the bundle layout, and `verify`
+/// property and model checks on the shared rules. Expected strings were printed by the reference
+/// `rattlepack` binary.
+namespace bp_graph
+
+// --- graph analysis: reference cases ---
+
+priv fn analyzed(edges: str, changes: [str]) -> str {
+    analyze_text(edges, changes) ?? "rejected"
+}
+
+test "traverses import order and invalidates a diamond once" {
+    let edges = "0\t2\n0\t1\n0\t2\n1\t3\n2\t3\n2\t4\n4\t\n"
+    assert analyzed(edges, ["3", "3"]) == "{\"order\":[0, 2, 3, 4, 1],\"affected\":[3, 1, 2, 0],\"cycles\":[]}"
+    assert analyzed(edges, ["4", "1"]) == "{\"order\":[0, 2, 3, 4, 1],\"affected\":[4, 1, 2, 0],\"cycles\":[]}"
+}
+
+test "separates connected components and excludes unreachable importers" {
+    let edges = "0\t1\n1\t2\n2\t1\n2\t3\n3\t4\n4\t3\n4\t5\n5\t5\n6\t0\n6\t6\n"
+    assert analyzed(edges, ["4", "6"]) == "{\"order\":[0, 1, 2, 3, 4, 5],\"affected\":[4, 3, 2, 1, 0],\"cycles\":[[1, 2], [3, 4], [5]]}"
+}
+
+test "keeps the largest valid range and distinguishes a singleton self-loop" {
+    assert analyzed("0\t2\n2\t1\n1\t1\n0\t0\n", []) == "{\"order\":[0, 2, 1],\"affected\":[],\"cycles\":[[0], [1]]}"
+}
+
+test "accepts a single isolated entry" {
+    let alone = "{\"order\":[0],\"affected\":[],\"cycles\":[]}"
+    assert analyzed("0\t", []) == alone
+    assert analyzed("0\t\n", []) == alone
+    assert analyzed("0\t\r\n", []) == alone
+    assert analyzed("0\t\n0\t", []) == alone
+    assert analyzed("0\t", ["+0", "00"]) == "{\"order\":[0],\"affected\":[0],\"cycles\":[]}"
+}
+
+test "reads IDs and line endings as the reference does" {
+    let pair = "{\"order\":[0, 1],\"affected\":[],\"cycles\":[]}"
+    assert analyzed("0\t1\r\n1\t\r\n", []) == pair
+    assert analyzed("+0\t+1\n001\t\n", []) == pair
+}
+
+test "rejects malformed input" {
+    let bad: [str; 19] = [
+        "", "\n", "0 1", "0", "1\t1", "0\t2", "0\t-1", "0\t1\t2", "0\t999999999999999999999",
+        "2\t0", "0\t18446744073709551615", "18446744073709551615\t0", "-0\t", "0\t 1\n1\t",
+        "0\t\n\n", "\t0", "0\t+", "0\t1\n1\t\r", "0\t2\n0\t",
+    ]
+    for edges in bad {
+        assert analyze_text(edges, []).is_none()
+    }
+}
+
+test "rejects changes that are not modules" {
+    for change in ["1", "", " 0", "-0", "x", "18446744073709551616"] {
+        assert analyze_text("0\t", [change.clone()]).is_none()
+    }
+}
+
+priv fn push_range(mut out: str, count: u64, descending: bool) {
+    for i in 0..count {
+        if i > 0 { out.push(", ") }
+        out.push_u64(if descending { count - 1 - i } else { i })
+    }
+}
+
+priv fn chain(count: u64) -> str {
+    let edges = ""
+    for i in 0..count - 1 {
+        if i > 0 { edges.push("\n") }
+        edges.push_u64(i)
+        edges.push("\t")
+        edges.push_u64(i + 1)
+    }
+    edges
+}
+
+test "handles long chains without recursion" {
+    let want = "{\"order\":["
+    push_range(mut want, 12_000, false)
+    want.push("],\"affected\":[")
+    push_range(mut want, 12_000, true)
+    want.push("],\"cycles\":[]}")
+    assert analyzed(chain(12_000), ["11999"]) == want
+}
+
+test "handles one component as long as the graph" {
+    let edges = chain(12_000)
+    edges.push("\n11999\t0")
+    let want = "{\"order\":["
+    push_range(mut want, 12_000, false)
+    // Importers are walked from the entry, so the component runs backwards round the ring.
+    want.push("],\"affected\":[],\"cycles\":[[0")
+    for i in 1..12_000 {
+        want.push(", ")
+        want.push_u64(12_000 - i)
+    }
+    want.push("]]}")
+    assert analyzed(edges, []) == want
+}
+
+test "streams more invalidation seeds than a process argument list holds" {
+    let input = ""
+    for _ in 0..550_000 {
+        input.push("1 ")
+    }
+    input.push("\n0\t1\n1\t\n")
+    assert (analyze_stream(input) ?? "rejected") == "{\"order\":[0, 1],\"affected\":[1, 0],\"cycles\":[]}"
+}
+
+test "splits streamed changes on any whitespace" {
+    let want = "{\"order\":[0, 1],\"affected\":[1, 0],\"cycles\":[]}"
+    // U+00A0, U+3000, U+2003 and a vertical tab all separate IDs in the reference.
+    assert (analyze_stream("+1 001\t1\u{a0}0\u{3000}1\u{2003}1\u{b}0\r\n0\t1\n1\t\n") ?? "rejected") == want
+    assert (analyze_stream("\n0\t\n") ?? "rejected") == "{\"order\":[0],\"affected\":[],\"cycles\":[]}"
+    for bad in ["", "0", "0 ", "0\n", "1\u{1c}0\n0\t\n", "2 1\n0\t\n", "0,0\n0\t\n", "0\n0\t9\n"] {
+        assert analyze_stream(bad).is_none()
+    }
+}
+
+// --- graph analysis: differential test ---
+
+@derive(Copy, Show)
+priv struct Import {
+    priv src: u64,
+    priv dst: u64,
+}
+
+@derive(Show)
+priv struct Case {
+    priv count: u64,
+    priv imports: Vec<Import>,
+    priv changes: Vec<u64>,
+}
+
+priv fn draw_case(mut t: std.Tape) -> Case {
+    let count = 2 + t.pick(19)
+    let sizes: [u64; 4] = [count, 2 * count, 4 * count, count * count]
+    let size = sizes[t.pick(4)]
+    let imports: Vec<Import> = []
+    for _ in 0..size {
+        let src = t.pick(count)
+        imports.push(Import { src, dst: t.pick(count) })
+    }
+    let changes: Vec<u64> = []
+    for _ in 0..t.pick(6) {
+        changes.push(t.pick(count))
+    }
+    Case { count, imports, changes }
+}
+
+/// Every module is declared first, so none is missing from the dense range.
+priv fn edge_text(c: Case) -> str {
+    let out = ""
+    for id in 0..c.count {
+        out.push_u64(id)
+        out.push("\t\n")
+    }
+    for edge in c.imports {
+        out.push_u64(edge.src)
+        out.push("\t")
+        out.push_u64(edge.dst)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn change_text(c: Case) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in c.changes {
+        out.push("$id")
+    }
+    out
+}
+
+priv fn visit(c: Case, id: u64, mut seen: Vec<bool>, mut order: Vec<u64>, mut finished: Vec<u64>) {
+    if seen[id] { return }
+    seen[id] = true
+    order.push(id)
+    for edge in c.imports {
+        if edge.src == id { visit(c, edge.dst, mut seen, mut order, mut finished) }
+    }
+    finished.push(id)
+}
+
+/// Breadth first from `found` to the importers that are still `open`, from the edge list alone.
+priv fn importers_of(c: Case, move found: Vec<u64>, mut open: Vec<bool>) -> Vec<u64> {
+    let out = found
+    let head: u64 = 0
+    while head < out.len() {
+        let id = out[head]
+        head += 1
+        for edge in c.imports {
+            if edge.dst == id && open[edge.src] {
+                open[edge.src] = false
+                out.push(edge.src)
+            }
+        }
+    }
+    out
+}
+
+priv fn push_list(mut out: str, ids: [u64]) {
+    out.push("[")
+    for i in 0..ids.len() {
+        if i > 0 { out.push(", ") }
+        out.push("${ids[i]}")
+    }
+    out.push("]")
+}
+
+/// Positive-length transitive closure and recursive walks: no adjacency lists, explicit stack or
+/// claimed bits shared with the implementation.
+priv fn oracle(c: Case) -> str {
+    let n = c.count
+    let reach = Vec.filled(n * n, false)
+    for edge in c.imports {
+        reach[edge.src * n + edge.dst] = true
+    }
+    for k in 0..n {
+        for i in 0..n {
+            if !reach[i * n + k] { continue }
+            for j in 0..n {
+                if reach[k * n + j] { reach[i * n + j] = true }
+            }
+        }
+    }
+    let seen = Vec.filled(n, false)
+    let order: Vec<u64> = []
+    let finished: Vec<u64> = []
+    visit(c, 0, mut seen, mut order, mut finished)
+
+    let open = seen.clone()
+    let seeds: Vec<u64> = []
+    for change in c.changes {
+        if open[change] {
+            open[change] = false
+            seeds.push(change)
+        }
+    }
+    let affected = importers_of(c, move seeds, mut open)
+
+    let out = "{\"order\":"
+    push_list(mut out, order)
+    out.push(",\"affected\":")
+    push_list(mut out, affected)
+    out.push(",\"cycles\":[")
+    let unassigned = seen.clone()
+    let separator = ""
+    for at in 0..finished.len() {
+        let root = finished[finished.len() - 1 - at]
+        if !unassigned[root] { continue }
+        let group = Vec.filled(n, false)
+        for j in 0..n {
+            group[j] = unassigned[j] && j != root && reach[root * n + j] && reach[j * n + root]
+        }
+        unassigned[root] = false
+        let members = importers_of(c, [root], mut group)
+        for member in members {
+            unassigned[member] = false
+        }
+        if reach[root * n + root] {
+            out.push(separator)
+            push_list(mut out, members)
+            separator = ", "
+        }
+    }
+    out.push("]}")
+    out
+}
+
+test "analysis agrees with recursive DFS and transitive closure on seeded multigraphs" {
+    verify.compare<Case, str>(
+        .{ name: "analyze_text", seed: 0x5241_5454, trials: 600 },
+        { mut t: std.Tape => draw_case(mut t) },
+        { c: Case => analyzed(edge_text(c), change_text(c)) },
+        { c: Case => oracle(c) },
+    )
+}
+
+test "the stream and argument forms agree on seeded multigraphs" {
+    verify.property(seed: 0x57_52_45_41, trials: 200) { mut t =>
+        let c = draw_case(mut t)
+        let input = ""
+        for change in c.changes {
+            input.push("$change ")
+        }
+        input.push("\n")
+        input.push(edge_text(c))
+        analyze_stream(input) == analyze_text(edge_text(c), change_text(c))
+    }
+}
+
+test "arbitrary text is answered or rejected without a trap" {
+    let alphabet: [str; 10] = ["0", "1", "2", "9", "+", "-", "\t", "\n", "\r", " "]
+    verify.property(seed: 77, trials: 3000) { mut t =>
+        let text = ""
+        for _ in 0..t.pick(24) {
+            text.push(alphabet[t.pick(10)])
+        }
+        let _ = analyze_text(text, ["0"])
+        let _ = analyze_stream(text)
+        let _ = order_bundle(text)
+        let _ = patch_plan(text)
+        true
+    }
+}
+
+// --- bundle layout ---
+
+/// `linked` by its definition, for a sorted `references`.
+priv fn linked_by_definition(modules: [i64], references: [i64]) -> bool {
+    for i in 0..modules.len() {
+        for j in i + 1..modules.len() {
+            if modules[i] >= modules[j] { return false }
+        }
+    }
+    for reference in references {
+        let found = false
+        for module in modules {
+            if module == reference { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// The list the base-4 digits of `code` spell, digit 0 ending it.
+priv fn digits(code: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let rest = code
+    while rest % 5 != 0 {
+        out.push((rest % 5).to_i64() - 1)
+        rest /= 5
+    }
+    out
+}
+
+test "linked holds exactly by its definition on every short list" {
+    for a in 0..625 {
+        let modules = digits(a)
+        for b in 0..625 {
+            let references = digits(b)
+            let answer = linked(modules, references)
+            let truth = linked_by_definition(modules, references)
+            let sorted = references.clone()
+            sorted.sort()
+            if sorted.view_of() == references.view_of() {
+                assert answer == truth
+            } else {
+                // An unsorted caller can only be refused too much.
+                assert !answer || truth
+            }
+        }
+    }
+}
+
+test "links a bundle in module order" {
+    assert (order_bundle("1 2\n2 1\n") ?? "") == "1\n2\n"
+    assert (order_bundle("1 2\n2 1") ?? "") == "1\n2\n"
+    assert (order_bundle("1 2\r\n2 1\r\n") ?? "") == "1\n2\n"
+    assert (order_bundle("2 2 2\n3 2\n") ?? "") == "2\n3\n"
+    assert (order_bundle("+1 -5 1\n1 -5\n") ?? "") == "-5\n1\n"
+    let extremes = "-9223372036854775808\n9223372036854775807 -9223372036854775808\n"
+    assert (order_bundle(extremes) ?? "") == "-9223372036854775808\n9223372036854775807\n"
+}
+
+test "rejects duplicate modules, missing references and malformed layouts" {
+    let bad: [str; 12] = [
+        "", "1\n", "1\n1 1\n", "3\n1 2\n", "\n1\n", "1\n\n", "1\n1\n\n", "1  2\n1 2\n",
+        "1 2 \n1 2\n", "1\t2\n1 2\n", "1 2\n2 1\r", "9223372036854775808\n1\n",
+    ]
+    for input in bad {
+        assert order_bundle(input).is_none()
+    }
+}
+
+test "shuffled modules come back ascending, and one repeat or gap refuses them" {
+    verify.property(seed: 31, trials: 300) { mut t =>
+        let modules: Vec<i64> = []
+        let next = t.int_span(-1000, 1000)
+        for _ in 0..1 + t.pick(30) {
+            modules.push(next)
+            next += t.int_span(1, 5)
+        }
+        let shuffled = modules.clone()
+        for i in 1..shuffled.len() {
+            let j = t.pick(i + 1)
+            let held = shuffled[i]
+            shuffled[i] = shuffled[j]
+            shuffled[j] = held
+        }
+        let want = ""
+        for id in modules {
+            want.push("$id\n")
+        }
+        let line = ""
+        for i in 0..shuffled.len() {
+            if i > 0 { line.push(" ") }
+            line.push("${shuffled[i]}")
+        }
+        let first = modules[t.pick(modules.len())]
+        (order_bundle("$first\n$line\n") ?? "") == want
+            && order_bundle("$first\n$line $first\n").is_none()
+            && order_bundle("$next\n$line\n").is_none()
+    }
+}
+
+test "plans patch offsets as the reference prints them" {
+    assert (patch_plan("patch-v1\t10\t2\t4\t3") ?? "") == "[2, 11]"
+    assert (patch_plan("patch-v1\t10\t2\t4\t1\t4\t5\t1") ?? "") == "[2, 3, 9]"
+    assert (patch_plan("patch-v1\t+10\t+2\t04\t+3") ?? "") == "[2, 11]"
+    assert (patch_plan("patch-v1\t4294967295\t0\t1\t1") ?? "") == "[0, 4294967295]"
+    assert (patch_plan("patch-v1\t10\t0\t10\t4294967295") ?? "") == "[0, 4294967295]"
+}
+
+test "rejects patch rows with a missing field, a bad range or an overflow" {
+    let bad: [str; 20] = [
+        "", "patch-v1", "patch-v1\t10", "patch-v1\t10\t2\t4", "patch-v1\t10\t2\t4\t1\t",
+        "patch-v1\t10\t0\t10\t1\t", "patch-v1\t10\t2\t4\t0", "patch-v1\t10\t4\t4\t1",
+        "patch-v1\t10\t4\t2\t1", "patch-v1\t10\t2\t11\t1", "patch-v1\t10\t2\t4\t1\t3\t5\t1",
+        "patch-v1\t10\t2\t4\t-1", "patch-v1\tx\t2\t4\t1", "patch-v1\t4294967296\t0\t1\t1",
+        "patch-v1\t10\t0\t10\t4294967296", "patch-v1\t10\t1\t10\t4294967295",
+        "patch-v1\t10\t0\t9\t4294967295", "patch-v1\t10\t0\t1\t18446744073709551615",
+        "patch-v1\t10\t2\t4\t1\r", "patch-v1\t4294967295\t0\t1\t4294967295",
+    ]
+    for row in bad {
+        assert patch_plan(row).is_none()
+    }
+}
+
+test "patch offsets are each start moved by the growth before it" {
+    verify.property(seed: 41, trials: 500) { mut t =>
+        let fields = ""
+        let want = "["
+        let end: u64 = 0
+        let removed: u64 = 0
+        let added: u64 = 0
+        for _ in 0..1 + t.pick(12) {
+            let start = end + t.pick(9)
+            end = start + 1 + t.pick(9)
+            let width = 1 + t.pick(9)
+            fields.push("\t$start\t$end\t$width")
+            want.push("${start + added - removed}, ")
+            removed += end - start
+            added += width
+        }
+        let len = end + t.pick(9)
+        want.push("${len + added - removed}]")
+        (patch_plan("patch-v1\t$len$fields") ?? "") == want
+    }
+}
+
+// --- shared rules ---
+
+test "rules decide every boundary" {
+    assert !cyclic(1, false) && cyclic(1, true) && cyclic(2, false)
+    assert extend(0, 0, 0) == 0
+    assert extend(3, 1, 8) == 3 && extend(3, 3, 8) == 4 && extend(3, 8, 8) == 0
+    assert extend(0, std.u64.MAX - 1, std.u64.MAX) == std.u64.MAX
+    assert extend(0, std.u64.MAX, std.u64.MAX) == 0
+    assert advance(std.u64.MAX, 0, std.u64.MAX) == std.u64.MAX
+    assert advance(std.u64.MAX - 1, 2, std.u64.MAX) == 0
+    let bit = true
+    assert claim(mut bit) && !bit && !claim(mut bit)
+    assert try_suffixes(false) && !try_suffixes(true)
+}
+
+test "extend and advance stay in range on the whole u64 domain" {
+    verify.property(seed: 5, trials: 2000) { mut t =>
+        let limit = t.draw<u64>()
+        let id = t.draw<u64>()
+        let count = t.uint_span(0, limit)
+        let extended = extend(count, id, limit)
+        let extends = if id < limit { extended > id && extended >= count && extended <= limit } else { extended == 0 }
+
+        let start = t.uint_span(0, limit)
+        let width = t.draw<u64>()
+        let moved = advance(start, width, limit)
+        let fits = width <= limit - start
+        extends && moved <= limit && (if fits { moved - start == width } else { moved == 0 })
+    }
+}
+
+test "a path keeps its answers only for what was asked of it" {
+    for bits in 0..64 {
+        let file = bits & 1 != 0
+        let listing = bits & 2 != 0
+        let probe = bits & 4 != 0
+        let is_file = bits & 8 != 0
+        let same_directory = bits & 16 != 0
+        let same_names = bits & 32 != 0
+        let want = if file { is_file } else { same_directory && (if listing { same_names } else { probe }) }
+        assert same_answers(file, listing, probe, is_file, same_directory, same_names) == want
+    }
+}
+
+// --- model check: claiming at discovery, in every expansion order ---
+
+priv const MODULES: u64 = 5
+
+/// Which modules import each module: a diamond over 0 with a cycle between 3 and 4.
+priv const IMPORTERS: [u8; 5] = [0b00110, 0b01000, 0b01000, 0b10000, 0b01000]
+
+/// Module 0 changed. `open` are unclaimed modules, `expanded` had their importers visited.
+@derive(Copy, Eq, Hash, Show)
+priv struct Invalidation {
+    priv open: u8,
+    priv expanded: u8,
+    priv queued: u64,
+}
+
+/// With `forget`, a claimed module stays open, so it is queued again.
+@derive(Copy)
+priv struct Invalidator {
+    priv forget: bool,
+}
+
+priv fn ones(bits: u8) -> u64 {
+    let count: u64 = 0
+    for i in 0..8 {
+        if (bits >> i.to_u8()) & 1 != 0 { count += 1 }
+    }
+    count
+}
+
+impl verify.Named<u64> for Invalidator {
+    fn action_name(_m: Self, a: u64) -> str { "expand $a" }
+}
+
+impl verify.Model<Invalidation, u64> for Invalidator {
+    fn init(_m: Self, mut out: Vec<Invalidation>) {
+        out.push(Invalidation { open: 0b11110, expanded: 0, queued: 1 })
+    }
+
+    fn actions(_m: Self, s: Invalidation, mut out: Vec<u64>) {
+        for id in 0..MODULES {
+            if (s.open >> id.to_u8()) & 1 == 0 && (s.expanded >> id.to_u8()) & 1 == 0 {
+                out.push(id)
+            }
+        }
+    }
+
+    fn step(m: Self, s: Invalidation, id: u64) -> Option<Invalidation> {
+        let next = s
+        let one: u8 = 1
+        next.expanded = s.expanded | (one << id.to_u8())
+        for parent in 0..MODULES {
+            let bit = one << parent.to_u8()
+            if IMPORTERS[id] & bit == 0 { continue }
+            let available = next.open & bit != 0
+            // Saturate so the mutant's state space stays finite.
+            if claim(mut available) && next.queued <= MODULES {
+                next.queued += 1
+                if !m.forget { next.open = next.open & ~bit }
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: Invalidation, mut broken: Vec<verify.FailureId>) {
+        let claimed = ~s.open & 0b11111
+        if s.queued != ones(claimed) {
+            broken.push(verify.FailureId.invariant("queue", .Custom("queued-twice")))
+        }
+        // Once nothing is left to expand, every importer of the change has been claimed.
+        if s.expanded == claimed && claimed != 0b11111 {
+            broken.push(verify.FailureId.invariant("queue", .Custom("importer-missed")))
+        }
+    }
+}
+
+test "claiming at discovery queues each importer once in every order" {
+    let space = verify.spec<Invalidator, Invalidation, u64>(Invalidator { forget: false })
+        .explore(.{ name: "invalidation", deadlock: false })
+    assert space.states_len() > MODULES
+
+    let mutant = verify.spec<Invalidator, Invalidation, u64>(Invalidator { forget: true })
+        .try_explore(.{ name: "invalidation", deadlock: false }).verdict
+    verify.breaks("forgotten claim", mutant, .{ op: .Some("queue"), kind: .Some(.Custom("queued-twice")) })
+        .assert_caught()
+}

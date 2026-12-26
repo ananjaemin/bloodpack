@@ -1,0 +1,362 @@
+/// Native CLI entrypoint for Bloodpack. Wire-compatible with Rattlepack's native binary
+/// (`resolve`, `batch`, `stream`, `observe`, `watch-stream`, `graph-core`, `link`, `check`).
+namespace bloodpack
+
+/// Maximum size of a single `check` input table header+body (256 MiB) to guard against
+/// malformed headers requesting unbounded memory before EOF.
+priv const MAX_CHECK_TABLE_BYTES: u64 = 256 * 1024 * 1024
+
+/// Maximum single line length in `stream` / `observe` / `watch-stream` (16 MiB).
+priv const MAX_STREAM_LINE_BYTES: u64 = 16 * 1024 * 1024
+
+priv fn write_out_safe(bytes: [u8]) needs { std.sys.Host } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out_no_sigpipe(bytes)?
+}
+
+priv fn write_line(text: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let out: str = text.clone()
+    out.push("\n")
+    write_out_safe(out)?
+}
+
+priv fn drain_warnings(mut s: bp_resolver.Session) needs { std.sys.Host } {
+    for text in s.take_warnings() {
+        std.sys.Stdio.eprintln(text)
+    }
+}
+
+/// Reads exactly `need` additional bytes from stdin onto `buf`, without over-reading past `need`.
+priv fn read_exact_stdin(mut buf: std.bytes.Bytes, need: u64) -> bool needs { std.sys.Host } {
+    let remaining = need
+    while remaining > 0 {
+        let .Ok(got) = (try std.sys.Stdio.read_in_max(mut buf, remaining)) else { return false }
+        if got == 0 { return false }
+        remaining -= got
+    }
+    true
+}
+
+priv fn process_stream_line(
+    cmd: str,
+    cwd: str,
+    mut s: bp_resolver.Session,
+    line: str,
+) -> Option<u8> needs { std.sys.Host } fails { std.sys.IoError } {
+    if line.is_empty() && cmd == "watch-stream" {
+        s.reset()
+        return .None
+    }
+    if cmd == "watch-stream"
+        && line.starts_with("patch-v1\t")
+        && !line.ends_with("\timport")
+        && !line.ends_with("\trequire")
+    {
+        let reply = bp_graph.patch_plan(line) ?? "null"
+        write_line(reply)?
+        return .None
+    }
+    let row = line.split("\t")
+    if cmd == "watch-stream" && row.len() == 2 && row[0] == "siblings-v1" {
+        let flag: str = if row[1].starts_with("/") && s.allow_siblings(row[1]) {
+            "1"
+        } else {
+            "0"
+        }
+        write_line(flag)?
+        return .None
+    }
+    if cmd == "observe" && row.len() == 2 && row[0] == "names" {
+        s.record_names(row[1])
+        write_line("")?
+        return .None
+    }
+    if row.len() != 4 || (row[3] != "import" && row[3] != "require") {
+        return .Some(2)
+    }
+    let found = s.resolve(cwd, row[0], row[1], row[2], row[3])
+    drain_warnings(mut s)
+    match found {
+        .Some(path) => {
+            if std.bytes.find_byte(path, 0, path.len(), '\n') < path.len() {
+                return .Some(2)
+            }
+            write_line(path)?
+        }
+        .None => write_line("")?,
+    }
+    .None
+}
+
+priv fn run_stream(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host } {
+    let cmd = args[0].clone()
+    let closest = args.len() == 3 && args[2] == "closest"
+    let extensions: Option<str> = if args.len() >= 2 { .Some(args[1].clone()) } else { .None }
+    let s = bp_resolver.Session.new(extensions, closest)
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let line_start: u64 = 0
+    let scan_pos: u64 = 0
+    while true {
+        let .Ok(n) = (try std.sys.Stdio.read_in(mut buf)) else { return 1 }
+        if n == 0 { break }
+        let len = buf.len()
+        while scan_pos < len {
+            let nl = std.bytes.find_byte(buf.view_of(), scan_pos, len, '\n')
+            if nl == len {
+                scan_pos = len
+                break
+            }
+            // Drop a single `\r` only when it immediately precedes `\n`, matching Rust `BufRead::lines`.
+            let line_end = if nl > line_start && buf.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+            let .Ok(line) = (try std.text.from_utf8(std.slice.to_vec(buf.view_of()[line_start..line_end]))) else { return 1 }
+            line_start = nl + 1
+            scan_pos = line_start
+            let step = try process_stream_line(cmd, cwd, mut s, line)
+            match step {
+                .Ok(.Some(code)) => return code,
+                .Ok(.None) => (),
+                .Err(_) => return 1,
+            }
+        }
+        if line_start > 0 {
+            buf.consume(line_start)
+            scan_pos -= line_start
+            line_start = 0
+        }
+        if buf.len() > MAX_STREAM_LINE_BYTES {
+            return 2
+        }
+    }
+    // An unterminated final line keeps any trailing `\r` intact, matching Rust `BufRead::lines`.
+    if buf.len() > line_start {
+        let .Ok(tail) = (try std.text.from_utf8(std.slice.to_vec(buf.view_of()[line_start..buf.len()]))) else { return 1 }
+        let step = try process_stream_line(cmd, cwd, mut s, tail)
+        match step {
+            .Ok(.Some(code)) => return code,
+            .Ok(.None) => (),
+            .Err(_) => return 1,
+        }
+    }
+    if cmd == "observe" {
+        let obs = s.observations_text()
+        if !obs.is_empty() {
+            let .Ok(_) = (try write_out_safe(obs)) else { return 1 }
+        }
+    }
+    0
+}
+
+priv fn run_check() -> u8 needs { std.sys.Host } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    if !read_exact_stdin(mut buf, 24) { return 1 }
+    let .Some(total_bytes) = bp_resolver.check_inputs_table_bytes(buf.view_of()) else { return 1 }
+    if total_bytes > MAX_CHECK_TABLE_BYTES { return 1 }
+    if !read_exact_stdin(mut buf, total_bytes - 24) { return 1 }
+    let .Some(text) = bp_resolver.check_inputs(buf.view_of()) else { return 1 }
+    let .Ok(_) = (try write_out_safe(text)) else { return 1 }
+    0
+}
+
+priv fn run_link() -> u8 needs { std.sys.Host } {
+    let .Ok(bytes) = (try std.sys.Stdio.read_all_bytes(std.u64.MAX)) else { return 1 }
+    let .Ok(input) = (try bytes.to_str()) else { return 1 }
+    let .Some(out) = bp_graph.order_bundle(input) else {
+        std.sys.Stdio.eprintln("Invalid bundle layout, duplicate id or missing module reference")
+        return 2
+    }
+    let .Ok(_) = (try write_out_safe(out)) else { return 1 }
+    0
+}
+
+priv fn run_graph_core(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("Usage: bloodpack graph-core EDGES [CHANGED_ID ...]")
+        return 2
+    }
+    if args[1] == "-" {
+        let .Ok(bytes) = (try std.sys.Stdio.read_all_bytes(std.u64.MAX)) else { return 1 }
+        let .Ok(input) = (try bytes.to_str()) else { return 1 }
+        let .Some(json) = bp_graph.analyze_stream(input) else {
+            std.sys.Stdio.eprintln("Invalid streamed graph")
+            return 2
+        }
+        let .Ok(_) = (try write_line(json)) else { return 1 }
+        return 0
+    }
+    let got_input: Option<str> = try std.sys.Fs.read_text(args[1])
+    let .Some(input) = got_input else {
+        std.sys.Stdio.eprintln("Cannot read ${args[1]}")
+        return 2
+    }
+    let changes: Vec<str> = []
+    for i in 2..args.len() {
+        changes.push(args[i].clone())
+    }
+    let .Some(json) = bp_graph.analyze_text(input, changes) else {
+        std.sys.Stdio.eprintln("Invalid graph input. Expected dense module ids starting at 0 and valid changed ids.")
+        return 2
+    }
+    let .Ok(_) = (try write_line(json)) else { return 1 }
+    0
+}
+
+/// Returns the `(start, end)` bounds of the next line in `text` starting at `at`, advancing `at`
+/// past the line ending. Strips `\r` only immediately before `\n`, matching Rust `str::lines`.
+priv fn next_line_bounds(text: str, mut at: u64) -> (u64, u64) {
+    let start = at
+    let nl = std.bytes.find_byte(text, start, text.len(), '\n')
+    if nl == text.len() {
+        at = text.len()
+        return (start, text.len())
+    }
+    at = nl + 1
+    let end = if nl > start && text.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+    (start, end)
+}
+
+priv fn run_batch(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host } {
+    let profile = args.len() == 3 && args[2] == "--profile"
+    let got_input: Option<str> = try std.sys.Fs.read_text(args[1])
+    let .Some(input) = got_input else {
+        std.sys.Stdio.eprintln("Cannot read ${args[1]}")
+        return 2
+    }
+    let keys: Vec<str> = []
+    let froms: Vec<str> = []
+    let reqs: Vec<str> = []
+    let plats: Vec<str> = []
+    let modes: Vec<str> = []
+    let at: u64 = 0
+    while at < input.len() {
+        let (start, end) = next_line_bounds(input, mut at)
+        let line: str = input[start..end].clone()
+        let row = line.split("\t")
+        if row.len() != 4 || (row[3] != "import" && row[3] != "require") {
+            std.sys.Stdio.eprintln("Invalid batch row")
+            return 2
+        }
+        keys.push(move line)
+        froms.push(row[0].clone())
+        reqs.push(row[1].clone())
+        plats.push(row[2].clone())
+        modes.push(row[3].clone())
+    }
+    let s = bp_resolver.Session.new(.None, false)
+    let results: Map<str, Option<str>> = Map.new()
+    let output: Vec<Option<str>> = []
+    let t0 = std.perf.now_ns()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        match results.get_cloned(key) {
+            .Some(v) => output.push(v),
+            .None => {
+                let value = s.resolve(cwd, froms[i], reqs[i], plats[i], modes[i])
+                drain_warnings(mut s)
+                results.insert(key.clone(), value.clone())
+                output.push(value)
+            }
+        }
+    }
+    let cold_us = (std.perf.now_ns() - t0) / 1000
+    if profile {
+        let scans = s.scans()
+        let t1 = std.perf.now_ns()
+        let warm: Vec<Option<str>> = []
+        for i in 0..keys.len() {
+            warm.push(s.resolve(cwd, froms[i], reqs[i], plats[i], modes[i]))
+            drain_warnings(mut s)
+        }
+        let warm_us = (std.perf.now_ns() - t1) / 1000
+        let t2 = std.perf.now_ns()
+        let hits: Vec<Option<str>> = []
+        for i in 0..keys.len() {
+            match results.get_cloned(keys[i]) {
+                .Some(v) => hits.push(v),
+                .None => (),
+            }
+        }
+        let cached_us = (std.perf.now_ns() - t2) / 1000
+        if hits.len() != output.len() || warm.len() != output.len() {
+            std.sys.Stdio.eprintln("Inconsistent resolution")
+            return 1
+        }
+        for i in 0..output.len() {
+            if hits[i] != output[i] || warm[i] != output[i] {
+                std.sys.Stdio.eprintln("Inconsistent resolution")
+                return 1
+            }
+        }
+        std.sys.Stdio.eprintln(
+            "{\"cold_us\":${cold_us},\"warm_us\":${warm_us},\"cached_us\":${cached_us},\"cache_hits\":${hits.len()},\"scans\":${scans},\"warm_scans\":${s.scans() - scans},\"index_us\":${s.index_us()}}",
+        )
+        for item in move warm {
+            output.push(item)
+        }
+    }
+    let out: str = ""
+    for item in output {
+        match item {
+            .Some(path) => out.push(path),
+            .None => (),
+        }
+        out.push("\n")
+    }
+    let .Ok(_) = (try write_out_safe(out)) else { return 1 }
+    0
+}
+
+priv fn run_resolve(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host } {
+    let esm = args.len() == 7 && args[6] == "--import"
+    if (!esm && args.len() != 6)
+        || args[0] != "resolve"
+        || args[2] != "--from"
+        || args[4] != "--platform"
+        || args[1].is_empty()
+        || args[3].is_empty()
+        || args[5].is_empty()
+        || std.bytes.find_byte(args[5], 0, args[5].len(), '/') < args[5].len()
+    {
+        std.sys.Stdio.eprintln("Usage: bloodpack resolve REQUEST --from FILE --platform PLATFORM [--import] | batch FILE [--profile]")
+        return 2
+    }
+    let mode: str = if esm { "import" } else { "require" }
+    let s = bp_resolver.Session.new(.None, false)
+    let found = s.resolve(cwd, args[3], args[1], args[5], mode)
+    drain_warnings(mut s)
+    match found {
+        .Some(file) => {
+            if file == bp_resolver.EMPTY_MODULE {
+                let .Ok(_) = (try write_line("")) else { return 1 }
+                std.sys.Stdio.eprintln("'${args[1]}' is disabled by a package map")
+            } else {
+                let .Ok(_) = (try write_line(file)) else { return 1 }
+            }
+            0
+        }
+        .None => {
+            std.sys.Stdio.eprintln("Cannot resolve '${args[1]}' from ${args[3]} (${args[5]})")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln("Usage: bloodpack resolve REQUEST --from FILE --platform PLATFORM [--import] | batch FILE [--profile]")
+        return 2
+    }
+    let cmd = args[0]
+    if args.len() == 1 && cmd == "check" { return run_check() }
+    if args.len() == 1 && cmd == "link" { return run_link() }
+    if cmd == "graph-core" { return run_graph_core(args) }
+    let .Ok(cwd) = (try std.sys.Fs.resolve(".")) else { return 1 }
+    let closest = args.len() == 3 && args[2] == "closest"
+    let is_stream = (args.len() <= 2 || closest)
+        && (cmd == "stream" || cmd == "observe" || cmd == "watch-stream")
+    if is_stream { return run_stream(args, cwd) }
+    let profile = args.len() == 3 && args[2] == "--profile"
+    if (args.len() == 2 || profile) && cmd == "batch" {
+        return run_batch(args, cwd)
+    }
+    run_resolve(args, cwd)
+}

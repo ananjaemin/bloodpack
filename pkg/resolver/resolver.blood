@@ -1,0 +1,537 @@
+/// Metro's resolution of modules: package maps, `exports`, platforms and extensions.
+namespace bp_resolver
+
+/// Virtual path of a module that a package map disables. Real paths never contain NUL, and callers
+/// supply an empty module for it.
+pub const EMPTY_MODULE: str = "\0rattle:empty"
+
+const FIELDS: [str; 3] = ["react-native", "browser", "main"]
+
+priv enum Redirect {
+    Keep
+    Empty
+    To(str)
+}
+
+priv fn mapped(data: Json) -> bool {
+    for name in FIELDS {
+        if data.field(name) is .Some(map) && map is .Object(_) { return true }
+    }
+    false
+}
+
+/// Merges the object maps with react-native first. A null entry hides the same key in a later
+/// field, and the search moves on to the next spelling.
+priv fn lookup(data: Json, keys: Vec<str>) -> Redirect {
+    for key in keys {
+        for name in FIELDS {
+            let .Some(map) = data.field(name) else { continue }
+            let .Some(target) = map.field(key) else { continue }
+            match target {
+                .Null => break,
+                .False => return .Empty,
+                .Text(path) => return .To(path.clone()),
+                .Object(_) | .Array(_) | .Other => return .Keep,
+            }
+        }
+    }
+    .Keep
+}
+
+priv fn spellings(key: str) -> Vec<str> { [key.clone(), "$key.js", "$key.json"] }
+
+/// The module that stands for the whole package. A map can replace it too, with or without its
+/// extension.
+priv fn entry(data: Json) -> str {
+    let main: str = "index"
+    for name in FIELDS {
+        if data.field(name) is .Some(value) && value is .Text(text) && !text.is_empty() {
+            main = text.clone()
+            break
+        }
+    }
+    if !mapped(data) { return main }
+    let other: str = if main.starts_with("./") { main[2..].clone() } else { "./$main" }
+    let keys: Vec<str> = []
+    for name in [main.clone(), other] {
+        keys.append_move(spellings(name))
+        let end = if name.ends_with(".js") { name.len() - 3 } else if name.ends_with(".json") { name.len() - 5 } else { name.len() }
+        keys.push(name[..end].clone())
+    }
+    if lookup(data, keys) is .To(target) { target } else { main }
+}
+
+priv struct Manifest {
+    root: str
+    data: Json
+    exports: Exports
+}
+
+/// Manifests by directory, and the manifest whose map governs each directory. Numbers are places
+/// in `manifests`.
+priv struct Cache {
+    manifests: Vec<Manifest>
+    packages: Map<str, Option<u64>>
+    owners: Map<str, Option<u64>>
+    /// Expo turns two defaults of Metro 0.88 off: a nested manifest hides the exports of its
+    /// package, and package maps apply before exports, not after.
+    closest: bool
+    warnings: Vec<str>
+}
+
+priv fn new_cache(closest: bool) -> Cache {
+    Cache { manifests: [], packages: Map.new(), owners: Map.new(), closest, warnings: [] }
+}
+
+priv fn read_manifest(dir: str) -> Option<Json> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(join_path(dir, "package.json"))? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    parse_json(text)
+}
+
+/// The manifest in this directory, if it has one.
+priv fn manifest_in(mut cache: Cache, dir: str) -> Option<u64> needs { std.sys.Fs } {
+    if cache.packages.get_cloned_str(dir) is .Some(known) { return known }
+    let found: Option<u64> = .None
+    if read_manifest(dir) is .Some(data) {
+        found = .Some(cache.manifests.len())
+        let exports = Exports.new(data)
+        cache.manifests.push(Manifest { root: dir.clone(), data, exports })
+    }
+    cache.packages.insert(dir.clone(), found)
+    found
+}
+
+/// The nearest manifest is authoritative, including when only an ancestor has a redirect. The
+/// search stops at the package boundary.
+priv fn map_owner(mut cache: Cache, dir: str) -> Option<u64> needs { std.sys.Fs } {
+    if cache.owners.get_cloned_str(dir) is .Some(known) { return known }
+    let owner: Option<u64> = .None
+    if file_name(dir) != .Some("node_modules") {
+        if manifest_in(mut cache, dir) is .Some(id) {
+            if mapped(cache.manifests[id].data) { owner = .Some(id) }
+        } else if parent_path(dir) is .Some(above) {
+            owner = map_owner(mut cache, above)
+        }
+    }
+    cache.owners.insert(dir.clone(), owner)
+    owner
+}
+
+/// File entries belong to the package that contains the target, and their replacements are
+/// relative to its manifest.
+priv fn redirect_in(cache: Cache, owner: u64, path: str) -> Redirect {
+    let package: view Manifest = cache.manifests[owner]
+    let .Some(relative) = below(path, package.root) else { return .Keep }
+    match lookup(package.data, spellings("./$relative")) {
+        .To(target) => .To(normalize(join_path(package.root, target))),
+        .Empty => .Empty,
+        .Keep => .Keep,
+    }
+}
+
+priv fn redirect(mut files: FileMap, mut cache: Cache, path: str) -> Redirect needs { std.sys.Fs } {
+    let .Some(dir) = parent_path(path) else { return .Keep }
+    let .Some(owner) = map_owner(mut cache, dir) else { return .Keep }
+    // A directory with its own manifest is outside the enclosing package.
+    if files.is_dir(path) && manifest_in(mut cache, path) is .Some(_) { return .Keep }
+    redirect_in(cache, owner, path)
+}
+
+/// Metro redirects each generated filename too, even if that file is missing.
+priv fn source(mut files: FileMap, mut cache: Cache, base: str, platform: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(owner) = map_owner(mut cache, parent_path(base)?) else { return files.source(base, platform) }
+    if files.file(base) is .Some(file) { return .Some(file) }
+    let suffixes: Vec<str> = [platform.clone(), "native", ""]
+    for i in 0..files.extensions.len() {
+        for suffix in suffixes {
+            let path = with_suffix(base, suffix, files.extensions[i])
+            let found = match redirect_in(cache, owner, path) {
+                .Empty => return .Some(EMPTY_MODULE.clone()),
+                .To(target) => files.file(target),
+                .Keep => files.file(path),
+            }
+            if found is .Some(file) { return .Some(file) }
+        }
+    }
+    .None
+}
+
+/// What the nearest manifest exports for a path inside the package at `root`.
+priv fn exported_by_closest(mut cache: Cache, root: str, path: str, mode: str) -> Option<str> needs { std.sys.Fs } {
+    let dir: str = path.clone()
+    let id = loop {
+        if manifest_in(mut cache, dir) is .Some(id) { break id }
+        if below(dir, root) == .Some("") { return .None }
+        dir = parent_path(dir)?
+    }
+    let rest = below(path, dir)?
+    let sub: str = if rest.is_empty() { "." } else { "./$rest" }
+    let package: view Manifest = cache.manifests[id]
+    exported_path(dir, package.data, package.exports, sub, mode)
+}
+
+/// A step of a plan. It has a path that is not resolved yet, never the file that wins.
+priv enum Probe {
+    Empty
+    Final(str)
+    Exact(str)
+    Source(str)
+    Legacy(str)
+}
+
+/// Adds the steps for one path, and answers where the package map leads. Directories wait until
+/// all source candidates have failed.
+priv fn module_probes(mut files: FileMap, mut cache: Cache, path: str, directory: bool, mut probes: Vec<Probe>) -> str
+    needs { std.sys.Fs }
+{
+    match redirect(mut files, mut cache, path) {
+        .Empty => {
+            probes.push(.Empty)
+            path.clone()
+        }
+        .To(target) => {
+            probes.push(.Source(target.clone()))
+            probes.push(.Legacy(target.clone()))
+            target.clone()
+        }
+        .Keep => {
+            if !directory { probes.push(.Source(path.clone())) }
+            probes.push(.Legacy(path.clone()))
+            path.clone()
+        }
+    }
+}
+
+priv fn is_relative(request: str) -> bool {
+    request.starts_with("./") || request.starts_with("../") || request == "." || request == ".."
+}
+
+/// The package a request names, and what follows inside it.
+priv struct Request {
+    name: str
+    rest: str
+}
+
+priv fn split_request(request: str) -> Option<Request> {
+    if request.starts_with("metro:babel-runtime/") {
+        return .Some(Request { name: "@babel/runtime", rest: request[20..].clone() })
+    }
+    if request.starts_with("metro:runtime/") {
+        return .Some(Request { name: "metro-runtime", rest: request[14..].clone() })
+    }
+    let size = request.len()
+    let end = request.find_byte_in(0, size, '/')
+    if request.starts_with("@") {
+        if end == size { return .None }
+        end = request.find_byte_in(end + 1, size, '/')
+    }
+    let tail = request[end..].clone()
+    .Some(Request { name: request[..end].clone(), rest: tail.trim_matches("/") })
+}
+
+/// Each `node_modules` from `dir` up to the root.
+priv fn module_roots(mut files: FileMap, dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    let at: str = dir.clone()
+    loop {
+        let modules = join_path(at, "node_modules")
+        if files.is_dir(modules) { roots.push(modules) }
+        let .Some(above) = parent_path(at) else { break roots }
+        at = above
+    }
+}
+
+/// A package with a manifest ends the walk through `node_modules`.
+priv fn is_package(mut files: FileMap, dir: str) -> bool needs { std.sys.Fs } {
+    files.is_dir(dir) && files.file(join_path(dir, "package.json")).is_some()
+}
+
+priv fn plan(mut files: FileMap, mut cache: Cache, dir: str, mut roots: Option<Vec<str>>, request: str, mode: str)
+    -> Option<Vec<Probe>> needs { std.sys.Fs }
+{
+    let probes: Vec<Probe> = []
+    if request.starts_with("/") || is_relative(request) {
+        let base = walk(if request.starts_with("/") { "/" } else { dir }, request)
+        module_probes(mut files, mut cache, base, request.ends_with("/"), mut probes)
+        return .Some(probes)
+    }
+    // Package names are redirected by the importer's own manifest.
+    let wanted: str = request.clone()
+    if map_owner(mut cache, dir) is .Some(owner) {
+        match lookup(cache.manifests[owner].data, spellings(request)) {
+            .Keep => {},
+            .Empty => return .Some([.Empty]),
+            .To(target) => {
+                let root = cache.manifests[owner].root.clone()
+                if target.starts_with("/") {
+                    cache.warnings.push("Absolute redirect of $request in $root/package.json")
+                    return .None
+                }
+                if is_relative(target) {
+                    module_probes(mut files, mut cache, normalize(join_path(root, target)), false, mut probes)
+                    return .Some(probes)
+                }
+                wanted = target.clone()
+            }
+        }
+    }
+    let directory = wanted.ends_with("/")
+    let parts = split_request(wanted)?
+    if roots.is_none() { roots = .Some(module_roots(mut files, dir)) }
+    let .Some(places) = roots else { return .None }
+    for modules in places {
+        let root = join_path(modules, parts.name)
+        if !files.is_dir(root) {
+            if parts.rest.is_empty() && !directory { probes.push(.Source(root)) }
+            continue
+        }
+        let done = if cache.closest {
+            plan_closest(mut files, mut cache, root, parts.rest, directory, mode, mut probes)
+        } else {
+            plan_package(mut files, mut cache, root, parts.rest, directory, mode, mut probes)
+        }
+        if done { break }
+    }
+    .Some(probes)
+}
+
+/// The path of `rest` inside the package at `root`.
+priv fn inside(root: str, rest: str) -> str {
+    if rest.is_empty() { return root.clone() }
+    let start: u64 = 0
+    while start < rest.len() && rest.byte(start) == '/' { start += 1 }
+    let tail = rest[start..].clone()
+    normalize(join_path(root, tail))
+}
+
+/// Adds the steps for a package in the order of Expo: its map, the exports of the nearest manifest,
+/// then the files. Answers whether the walk ends here.
+priv fn plan_closest(
+    mut files: FileMap, mut cache: Cache, root: str, rest: str, directory: bool, mode: str, mut probes: Vec<Probe>,
+) -> bool needs { std.sys.Fs } {
+    let path = inside(root, rest)
+    let slash = directory
+    match redirect(mut files, mut cache, path) {
+        .Keep => {},
+        .Empty => {
+            probes.push(.Empty)
+            return true
+        }
+        .To(target) => {
+            path = target.clone()
+            slash = false
+        }
+    }
+    if exported_by_closest(mut cache, root, path, mode) is .Some(file) { probes.push(.Final(file)) }
+    let base = module_probes(mut files, mut cache, path, slash, mut probes)
+    is_package(mut files, base)
+}
+
+/// Adds the steps for a package in the order of Metro: its exports, then the files. Answers whether
+/// the walk ends here.
+priv fn plan_package(
+    mut files: FileMap, mut cache: Cache, root: str, rest: str, directory: bool, mode: str, mut probes: Vec<Probe>,
+) -> bool needs { std.sys.Fs } {
+    let exported = false
+    if manifest_in(mut cache, root) is .Some(id) {
+        let package: view Manifest = cache.manifests[id]
+        exported = package.data.field("exports") is .Some(value) && !(value is .Null)
+        let sub: str = if rest.is_empty() { "." } else { "./$rest" }
+        if exported_path(root, package.data, package.exports, sub, mode) is .Some(target) { probes.push(.Exact(target)) }
+    }
+    let path = inside(root, rest)
+    let slash = directory
+    // Without exports the map applies to the subpath before and again during file lookup.
+    // Exported files are redirected once found.
+    if !exported {
+        match redirect(mut files, mut cache, path) {
+            .Keep => {},
+            .Empty => {
+                probes.push(.Empty)
+                return true
+            }
+            .To(target) => {
+                path = target.clone()
+                slash = false
+            }
+        }
+    }
+    let base = module_probes(mut files, mut cache, path, slash, mut probes)
+    is_package(mut files, base)
+}
+
+/// What one step finds. A package with a broken entry stops the plan.
+priv enum Found {
+    File(str)
+    Nothing
+    Stop
+}
+
+priv fn found_or_next(file: Option<str>) -> Found {
+    if file is .Some(path) { .File(path.clone()) } else { .Nothing }
+}
+
+priv fn probe_exact(mut files: FileMap, mut cache: Cache, path: str, platform: str) -> Found needs { std.sys.Fs } {
+    let .Some(file) = files.file(path) else { return .Nothing }
+    match redirect(mut files, mut cache, file) {
+        .Keep => .File(file),
+        .Empty => .File(EMPTY_MODULE.clone()),
+        .To(target) => {
+            let next: Vec<Probe> = []
+            module_probes(mut files, mut cache, target, false, mut next)
+            .File(probe_files(mut files, mut cache, next, platform) ?? file)
+        }
+    }
+}
+
+priv fn probe_source(mut files: FileMap, mut cache: Cache, base: str, platform: str) -> Found needs { std.sys.Fs } {
+    // Explicit filenames outrank every platform suffix.
+    let exact = files.file(base)
+    if !bp_graph.try_suffixes(exact.is_some()) { return found_or_next(exact) }
+    found_or_next(source(mut files, mut cache, base, platform))
+}
+
+priv fn probe_legacy(mut files: FileMap, mut cache: Cache, base: str, platform: str) -> Found needs { std.sys.Fs } {
+    if !files.is_dir(base) { return .Nothing }
+    if files.file(join_path(base, "package.json")).is_none() {
+        return found_or_next(source(mut files, mut cache, join_path(base, "index"), platform))
+    }
+    let .Some(id) = manifest_in(mut cache, base) else { return .Stop }
+    let target = inside(base, entry(cache.manifests[id].data))
+    if source(mut files, mut cache, target, platform) is .Some(file) { return .File(file) }
+    if source(mut files, mut cache, join_path(target, "index"), platform) is .Some(file) { return .File(file) }
+    cache.warnings.push("Invalid package entry in ${join_path(base, "package.json")}")
+    .Stop
+}
+
+priv fn probe_files(mut files: FileMap, mut cache: Cache, probes: Vec<Probe>, platform: str) -> Option<str>
+    needs { std.sys.Fs }
+{
+    for probe in probes {
+        let found: Found = match probe {
+            .Empty => .File(EMPTY_MODULE.clone()),
+            .Final(path) => found_or_next(files.file(path)),
+            .Exact(path) => probe_exact(mut files, mut cache, path, platform),
+            .Source(base) => probe_source(mut files, mut cache, base, platform),
+            .Legacy(base) => probe_legacy(mut files, mut cache, base, platform),
+        }
+        match found {
+            .File(path) => return .Some(path),
+            .Stop => return .None,
+            .Nothing => {},
+        }
+    }
+    .None
+}
+
+/// A directory with importers. They share its plans, and so do all platforms in one snapshot.
+priv struct Directory {
+    path: str
+    roots: Option<Vec<str>>
+    imports: Map<str, Vec<Probe>>
+    commonjs: Map<str, Vec<Probe>>
+}
+
+priv struct Search {
+    cwd: str
+    origins: Map<str, u64>
+    ids: Map<str, u64>
+    dirs: Vec<Directory>
+}
+
+priv fn new_search() -> Search { Search { cwd: "", origins: Map.new(), ids: Map.new(), dirs: [] } }
+
+/// The place of the importer's directory in `dirs`.
+priv fn directory_of(mut search: Search, cwd: str, from: str) -> Option<u64> {
+    // Relative importers mean something else in another working directory.
+    if search.cwd != cwd {
+        search.cwd = cwd.clone()
+        search.origins.clear()
+    }
+    if search.origins.get_cloned_str(from) is .Some(id) { return .Some(id) }
+    let origin = normalize(join_path(cwd, from))
+    // Metro uses PROJECT_ROOT/. as a synthetic importer for runtime modules.
+    let itself = from.ends_with("/.") || from.ends_with("/") || from == "."
+    let path: str = if itself { origin } else { parent_path(origin)? }
+    let id = search.ids.ensure_str(path, search.dirs.len())
+    if id == search.dirs.len() {
+        search.dirs.push(Directory { path, roots: .None, imports: Map.new(), commonjs: Map.new() })
+    }
+    search.origins.insert(from.clone(), id)
+    .Some(id)
+}
+
+/// One resolver per graph build. Everything it reads belongs to one snapshot of the file system
+/// until `reset`.
+pub struct Session {
+    priv search: Search
+    priv files: FileMap
+    priv cache: Cache
+}
+
+/// `extensions` replaces Metro's list, separated by commas and in search order. `closest` follows
+/// the order of Expo for package maps and nested manifests.
+pub fn Session.new(extensions: Option<str>, closest: bool) -> Session {
+    Session { search: new_search(), files: FileMap.new(extensions), cache: new_cache(closest) }
+}
+
+/// Starts a new snapshot. Nothing that was read before is used again.
+pub fn Session.reset(mut s: Session) {
+    s.search = new_search()
+    s.files = s.files.fresh()
+    s.cache = new_cache(s.cache.closest)
+}
+
+/// The real path of the module that `request` means in the file `from`, `EMPTY_MODULE` for one that
+/// a package map disables, or `.None`. `mode` is `import` or `require`.
+pub fn Session.resolve(mut s: Session, cwd: str, from: str, request: str, platform: str, mode: str) -> Option<str>
+    needs { std.sys.Fs }
+{
+    let id = directory_of(mut s.search, cwd, from)?
+    let import = mode == "import"
+    let known = if import { s.search.dirs[id].imports.get_view_str(request) } else { s.search.dirs[id].commonjs.get_view_str(request) }
+    if known is .Some(probes) { return probe_files(mut s.files, mut s.cache, probes, platform) }
+    let dir = s.search.dirs[id].path.clone()
+    let probes = plan(mut s.files, mut s.cache, dir, mut s.search.dirs[id].roots, request, mode)?
+    let found = probe_files(mut s.files, mut s.cache, probes, platform)
+    if import {
+        s.search.dirs[id].imports.insert(request.clone(), probes)
+    } else {
+        s.search.dirs[id].commonjs.insert(request.clone(), probes)
+    }
+    found
+}
+
+/// Whether no package map can redirect a file in this absolute directory.
+pub fn Session.allow_siblings(mut s: Session, dir: str) -> bool needs { std.sys.Fs } {
+    dir.starts_with("/") && map_owner(mut s.cache, dir).is_none()
+}
+
+/// Reports every name of a directory that the caller listed itself.
+pub fn Session.record_names(mut s: Session, dir: str) needs { std.sys.Fs } {
+    let _ = s.files.index(dir, "")
+}
+
+/// The inputs of every answer so far, one per line: `F`, `D`, `L` or `N`, a tab and the path. `L`
+/// has another tab and the names, as `Names.text` writes them.
+pub fn Session.observations_text(mut s: Session) -> str needs { std.sys.Fs } {
+    let out: str = ""
+    s.files.observations(mut out)
+    s.cache.packages.for_each { dir, id =>
+        out.push(if id.is_some() { "F\t" } else { "N\t" })
+        out.push("$dir/package.json\n")
+    }
+    out
+}
+
+/// Takes the messages for stderr that explain why a request had no answer.
+pub fn Session.take_warnings(mut s: Session) -> Vec<str> { std.mem.take(mut s.cache.warnings) }
+
+/// How many directories were listed.
+pub fn Session.scans(s: Session) -> u64 { s.files.scans }
+
+/// How many microseconds went into listing them.
+pub fn Session.index_us(s: Session) -> u64 { s.files.index_us }

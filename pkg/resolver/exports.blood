@@ -1,0 +1,139 @@
+/// The `exports` field of a package.
+namespace bp_resolver
+
+/// Whether no component of a target or of what `*` stands for can leave the package.
+priv fn valid(path: str) -> bool {
+    if path.contains("\\") { return false }
+    let start: u64 = 0
+    while start <= path.len() {
+        let end = path.find_byte_in(start, path.len(), '/')
+        let part: view str = path[start..end]
+        if part == "." || part == ".." || part.eq_ignore_ascii_case("node_modules") { return false }
+        start = end + 1
+    }
+    true
+}
+
+/// `Skip` means that no condition is active, so the next one gets its turn. `Blocked` stops there.
+priv enum Choice {
+    Target(str)
+    Blocked
+    Skip
+}
+
+/// Whether JavaScript orders this key as a number. `"01"` and `"4294967295"` are plain names.
+priv fn array_index(key: str) -> bool {
+    if key.is_empty() || key.len() > 10 || (key.len() > 1 && key.byte(0) == '0') { return false }
+    let index: u64 = 0
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if c < '0' || c > '9' { return false }
+        index = index * 10 + (c - '0').to_u64()
+    }
+    index < 4294967295
+}
+
+priv fn reduce(value: Json, mode: str) -> Choice {
+    match value {
+        .Text(path) => if path.starts_with("./") && valid(path[2..]) { .Target(path.clone()) } else { .Blocked },
+        .Array(items) => {
+            let last: Choice = if items.is_empty() { .Blocked } else { .Skip }
+            for item in items {
+                match reduce(item, mode) {
+                    .Skip => {},
+                    .Blocked => last = .Blocked,
+                    .Target(path) => return .Target(path),
+                }
+            }
+            last
+        }
+        .Object(fields) => {
+            // Node refuses these keys before it looks at any condition.
+            for field in fields {
+                if array_index(field.key) { return .Blocked }
+            }
+            for field in fields {
+                if field.key != "default" && field.key != "react-native" && field.key != mode { continue }
+                match reduce(field.value, mode) {
+                    .Skip => {},
+                    .Blocked => return .Blocked,
+                    .Target(path) => return .Target(path),
+                }
+            }
+            .Skip
+        }
+        .Null | .False | .Other => .Blocked,
+    }
+}
+
+/// The keys of `exports`, sorted into subpaths, patterns and conditions once per package. Each
+/// number is a place in the fields.
+pub struct Exports {
+    exact: Map<str, u64>
+    patterns: Vec<u64>
+    mixed: bool
+}
+
+pub fn Exports.new(data: Json) -> Exports {
+    let exact: Map<str, u64> = Map.new()
+    let patterns: Vec<u64> = []
+    let conditions = false
+    if data.field("exports") is .Some(exports) && exports is .Object(fields) {
+        for i in 0..fields.len() {
+            let key: view str = fields[i].key
+            if !key.starts_with(".") {
+                conditions = true
+            } else if key.contains("*") {
+                patterns.push(i)
+            } else {
+                exact.insert(key.to_owned(), i)
+            }
+        }
+    }
+    let mixed = conditions && (!exact.is_empty() || !patterns.is_empty())
+    Exports { exact, patterns, mixed }
+}
+
+priv fn reduce_to(value: Json, mode: str) -> Option<str> {
+    match reduce(value, mode) {
+        .Target(path) => .Some(path),
+        .Blocked | .Skip => .None,
+    }
+}
+
+/// The target of `sub`, which is `.` or starts with `./`. An exact key comes first, then the
+/// pattern with the longest text before its `*`, then the longest pattern.
+pub fn Exports.select(index: Exports, exports: Json, sub: str, mode: str) -> Option<str> {
+    if index.mixed { return .None }
+    if index.exact.is_empty() && index.patterns.is_empty() {
+        return if sub == "." { reduce_to(exports, mode) } else { .None }
+    }
+    let .Object(fields) = exports else { return .None }
+    if index.exact.index_of_str_opt(sub) is .Some(at) {
+        return reduce_to(fields[index.exact.values_view()[at]].value, mode)
+    }
+    let best: Option<u64> = .None
+    let head: u64 = 0
+    let size: u64 = 0
+    for i in index.patterns {
+        let key: view str = fields[i].key
+        let star = key.find_byte_in(0, key.len(), '*')
+        let longer = star > head || (star == head && key.len() > size)
+        if longer && sub.len() >= key.len() && sub.starts_with(key[..star]) && sub.ends_with(key[star + 1..]) {
+            best = .Some(i)
+            head = star
+            size = key.len()
+        }
+    }
+    let field: view Json.Field = fields[best?]
+    let target = reduce_to(field.value, mode)?
+    let capture: view str = sub[head..sub.len() - (size - head - 1)]
+    if valid(capture) { .Some(target.replace("*", capture)) } else { .None }
+}
+
+/// The file that the package at `root` exports for `sub`, whether or not it exists.
+priv fn exported_path(root: str, data: Json, index: Exports, sub: str, mode: str) -> Option<str> {
+    let exports = data.field("exports")?
+    let target = index.select(exports, sub, mode)?
+    .Some(join_path(root, target))
+}

@@ -1,0 +1,114 @@
+/// Path text. Metro joins paths lexically before it looks at links or missing directories, so
+/// these work on the text alone. They answer what Rust's `Path` answers in Rattlepack: a `.` or an
+/// empty component inside a path stays in its text and names nothing.
+namespace bp_resolver
+
+/// Where `p[..from]` ends without its trailing separators and `.` components. The root stays.
+priv fn trimmed(p: str, from: u64) -> u64 {
+    let bytes: [u8] = p
+    loop (end: u64 = from) {
+        if end <= 1 { break end }
+        if bytes[end - 1] == '/' { continue(end - 1) }
+        if bytes[end - 1] != '.' || bytes[end - 2] != '/' { break end }
+        if end == 2 { break 1 }
+        continue(end - 2)
+    }
+}
+
+/// Where the component that ends at `end` starts.
+priv fn component_start(p: str, end: u64) -> u64 {
+    let bytes: [u8] = p
+    loop (at: u64 = end) {
+        if at == 0 || bytes[at - 1] == '/' { break at }
+        continue(at - 1)
+    }
+}
+
+/// The path without its last component, or `.None` for the root.
+priv fn parent_path(p: str) -> Option<str> {
+    let end = trimmed(p, p.len())
+    let start = component_start(p, end)
+    if start == end { return .None }
+    .Some(p[..trimmed(p, start)].clone())
+}
+
+/// The last component, or `.None` for the root and for `..`.
+priv fn file_name(p: str) -> Option<str> {
+    let end = trimmed(p, p.len())
+    let start = component_start(p, end)
+    let leaf: view str = p[start..end]
+    if leaf.is_empty() || leaf == ".." { .None } else { .Some(leaf.to_owned()) }
+}
+
+/// `child` under `base`, or `child` itself when it is absolute.
+priv fn join_path(base: str, child: str) -> str {
+    if child.starts_with("/") { return child.clone() }
+    let out: str = base.clone()
+    if !out.is_empty() && !out.ends_with("/") { out.push("/") }
+    out.push(child)
+    out
+}
+
+/// Where the component after `at` ends and starts, past separators and `.` components.
+priv fn next_component(p: str, at: u64) -> (u64, u64) {
+    let bytes: [u8] = p
+    let start = at
+    loop {
+        while start < bytes.len() && bytes[start] == '/' { start += 1 }
+        let end = start
+        while end < bytes.len() && bytes[end] != '/' { end += 1 }
+        if end - start == 1 && bytes[start] == '.' {
+            start = end
+            continue
+        }
+        break (start, end)
+    }
+}
+
+/// `p` below `root`, empty when they are the same path and `.None` when it is outside.
+priv fn below(p: str, root: str) -> Option<view str> {
+    let at: u64 = 0
+    if p.starts_with(root) && p.len() > root.len() && p.byte(root.len()) == '/' {
+        at = root.len()
+    } else {
+        let seen: u64 = 0
+        loop {
+            let (start, end) = next_component(root, seen)
+            if start == end { break }
+            let (own, stop) = next_component(p, at)
+            if root[start..end] != p[own..stop] { return .None }
+            seen = end
+            at = stop
+        }
+    }
+    let (start, _) = next_component(p, at)
+    let end = trimmed(p, p.len())
+    let rest: view str = if start < end { p[start..end] } else { p[0..0] }
+    .Some(rest)
+}
+
+/// `p` without `.`, `..` and empty components. A `..` above the root is dropped.
+pub fn normalize(p: str) -> str {
+    if !p.contains("/.") && !p.contains("//") && !p.ends_with("/") { return p.clone() }
+    walk("/", p)
+}
+
+/// Follows the components of `route` from the clean path `base`.
+priv fn walk(base: str, route: str) -> str {
+    let out: str = base.clone()
+    let bytes: [u8] = route
+    let start: u64 = 0
+    while start <= bytes.len() {
+        let end = start
+        while end < bytes.len() && bytes[end] != '/' { end += 1 }
+        let part: view str = route[start..end]
+        if part == ".." {
+            out = out[..trimmed(out, component_start(out, out.len()))].clone()
+        } else if !part.is_empty() && part != "." {
+            if !out.ends_with("/") { out.push("/") }
+            out.push(part)
+        }
+        start = end + 1
+    }
+    out
+}

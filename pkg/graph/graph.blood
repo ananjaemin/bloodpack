@@ -1,0 +1,252 @@
+/// Module graph analysis: import order, invalidation and import cycles. Port of Rattlepack's
+/// `src/graph.rt`; accepted inputs and output bytes match the `graph-core` command.
+///
+/// Module IDs are dense and zero-based, and module 0 is the entry. The edge text has one
+/// `src<TAB>dst` line per import, in import order, or `src<TAB>` to declare a module alone. An ID is
+/// decimal with an optional `+`. A line ends at `\n` or `\r\n`; a `\r` on an unterminated last line
+/// is part of that line.
+namespace bp_graph
+
+/// The order of outgoing edges is the import order. Both directions are kept, for component
+/// discovery and for invalidation.
+priv struct Graph {
+    priv deps: Vec<Vec<u64>>,
+    priv importers: Vec<Vec<u64>>,
+}
+
+/// One depth-first walk from the entry.
+priv struct Walk {
+    /// Modules in discovery (preorder) order.
+    priv order: Vec<u64>,
+    /// Modules in finishing (postorder) order, which Kosaraju's algorithm needs.
+    priv finished: Vec<u64>,
+    /// Which modules the entry reaches.
+    priv reached: Vec<bool>,
+}
+
+/// The changed modules an invalidation starts from.
+priv struct Seeds {
+    /// Reachable modules not yet claimed, so unreachable and repeated changes are dropped.
+    priv remaining: Vec<bool>,
+    priv ids: Vec<u64>,
+}
+
+/// Analyzes `edges_text` for the `changes` module IDs and returns one line of JSON without a final
+/// newline: `{"order":[..],"affected":[..],"cycles":[[..], ..]}`, with `", "` between array items.
+///
+/// - `order`: the modules the entry reaches, in depth-first import order.
+/// - `affected`: the changed modules and everything that imports them, breadth first.
+/// - `cycles`: the reachable strongly connected components that contain a cycle.
+///
+/// `.None` for an empty input, a malformed line or ID, a gap in the IDs, or a change that is not a
+/// module of the graph.
+pub fn analyze_text(edges_text: str, changes: [str]) -> Option<str> {
+    let .Some(graph) = parse(edges_text) else { return .None }
+    let walk = traverse(graph)
+    let seeds = Seeds { remaining: walk.reached.clone(), ids: [] }
+    for change in changes {
+        if !seed(mut seeds, change) { return .None }
+    }
+    .Some(report(graph, move walk, move seeds))
+}
+
+/// [[analyze_text]] for one stream: the first line holds the changed IDs, separated by whitespace,
+/// and everything after its `\n` is the edge text. `.None` also when there is no `\n`. The changes
+/// are read in place, so any number of repeated IDs costs one pass.
+pub fn analyze_stream(stdin_text: str) -> Option<str> {
+    let newline = std.bytes.find_byte(stdin_text, 0, stdin_text.len(), '\n')
+    if newline == stdin_text.len() { return .None }
+    let edges: view str = stdin_text[newline + 1..]
+    let .Some(graph) = parse(edges) else { return .None }
+    let walk = traverse(graph)
+    let seeds = Seeds { remaining: walk.reached.clone(), ids: [] }
+    let changes: view str = stdin_text[..newline]
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < changes.len() {
+        let scalar = std.text.decode_char(changes, at)
+        if is_space(scalar.c) {
+            if at > start && !seed(mut seeds, changes[start..at]) { return .None }
+            start = at + scalar.len
+        }
+        at += scalar.len
+    }
+    if at > start && !seed(mut seeds, changes[start..at]) { return .None }
+    .Some(report(graph, move walk, move seeds))
+}
+
+/// Unicode `White_Space`, the separators `str::split_whitespace` uses in the reference.
+priv fn is_space(c: u32) -> bool {
+    match c {
+        9 | 10 | 11 | 12 | 13 | 32 | 0x85 | 0xA0 | 0x1680 => true,
+        0x2028 | 0x2029 | 0x202F | 0x205F | 0x3000 => true,
+        _ => c >= 0x2000 && c <= 0x200A,
+    }
+}
+
+/// The bounds of the line at `at` without its ending; moves `at` to the next line. Unlike
+/// `std.text.lines`, a `\r` is dropped only when a `\n` follows it, as in the reference.
+priv fn next_line(text: str, mut at: u64) -> (u64, u64)
+    requires at < text.len()
+{
+    let start = at
+    let newline = std.bytes.find_byte(text, start, text.len(), '\n')
+    if newline == text.len() {
+        at = newline
+        return (start, newline)
+    }
+    at = newline + 1
+    let end = if newline > start && text.byte(newline - 1) == '\r' { newline - 1 } else { newline }
+    (start, end)
+}
+
+priv fn line_count(text: str) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let _ = next_line(text, mut at)
+        count += 1
+    }
+    count
+}
+
+priv fn parse_id(text: str) -> Option<u64> {
+    (try std.num.parse_u64(text)).ok()
+}
+
+priv fn parse(input: str) -> Option<Graph> {
+    // Even without declarations, each line introduces at most two IDs.
+    // Reject sparse or oversized IDs before allocating the adjacency lists.
+    let limit = line_count(input) * 2
+    if limit == 0 { return .None }
+    let present = Vec.filled(limit, false)
+    let edges: Vec<(u64, u64)> = []
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < input.len() {
+        let (start, end) = next_line(input, mut at)
+        let tab = std.bytes.find_byte(input, start, end, '\t')
+        if tab == end { return .None }
+        let .Some(src) = parse_id(input[start..tab]) else { return .None }
+        count = extend(count, src, limit)
+        if count == 0 { return .None }
+        present[src] = true
+        if tab + 1 < end {
+            let .Some(dst) = parse_id(input[tab + 1..end]) else { return .None }
+            count = extend(count, dst, limit)
+            if count == 0 { return .None }
+            present[dst] = true
+            edges.push((src, dst))
+        }
+    }
+    for i in 0..count {
+        if !present[i] { return .None }
+    }
+    let deps: Vec<Vec<u64>> = Vec.with_capacity(count)
+    let importers: Vec<Vec<u64>> = Vec.with_capacity(count)
+    for _ in 0..count {
+        deps.push([])
+        importers.push([])
+    }
+    for edge in edges {
+        let (src, dst) = edge
+        deps[src].push(dst)
+        importers[dst].push(src)
+    }
+    .Some(Graph { deps, importers })
+}
+
+/// Iterative depth-first walk from module 0, without one call frame per module.
+priv fn traverse(graph: Graph) -> Walk {
+    let count = graph.deps.len()
+    let unseen = Vec.filled(count, true)
+    // Each frame is a module and the index of its next import.
+    let stack: Vec<(u64, u64)> = [(0, 0)]
+    let order: Vec<u64> = [0]
+    let finished: Vec<u64> = Vec.with_capacity(count)
+    unseen[0] = false
+    while (try stack.pop()).ok() is .Some(frame) {
+        let (id, next) = frame
+        let degree = graph.deps[id].len()
+        if next == degree {
+            finished.push(id)
+            continue
+        }
+        let child = graph.deps[id][next]
+        stack.push((id, advance(next, 1, degree)))
+        if claim(mut unseen[child]) {
+            order.push(child)
+            stack.push((child, 0))
+        }
+    }
+    for bit in mut unseen {
+        bit = !bit
+    }
+    Walk { order, finished, reached: unseen }
+}
+
+/// Breadth-first walk over importers. Modules are marked when queued, so diamonds, repeated
+/// imports and cycles never duplicate IDs.
+priv fn reverse_walk(graph: Graph, mut available: Vec<bool>, move queue: Vec<u64>) -> Vec<u64> {
+    let found = queue
+    let head: u64 = 0
+    while head < found.len() {
+        let id = found[head]
+        head = advance(head, 1, found.len())
+        for parent in graph.importers[id] {
+            if claim(mut available[parent]) {
+                found.push(parent)
+            }
+        }
+    }
+    found
+}
+
+/// Queues one changed ID. False when it is not an ID of a module in the graph.
+priv fn seed(mut seeds: Seeds, change: str) -> bool {
+    let .Some(id) = parse_id(change) else { return false }
+    if id >= seeds.remaining.len() { return false }
+    if claim(mut seeds.remaining[id]) {
+        seeds.ids.push(id)
+    }
+    true
+}
+
+priv fn report(graph: Graph, move walk: Walk, move seeds: Seeds) -> str {
+    let remaining = std.mem.take(mut seeds.remaining)
+    let affected = reverse_walk(graph, mut remaining, std.mem.take(mut seeds.ids))
+
+    // Kosaraju: take components in reverse finishing order, walking edges backwards.
+    let available = std.mem.take(mut walk.reached)
+    let cycles: Vec<Vec<u64>> = []
+    while (try walk.finished.pop()).ok() is .Some(id) {
+        if !claim(mut available[id]) { continue }
+        let component = reverse_walk(graph, mut available, [id])
+        let self_loop = component.len() == 1 && graph.deps[id].contains(id)
+        if cyclic(component.len(), self_loop) {
+            cycles.push(component)
+        }
+    }
+
+    let out: str = "{\"order\":"
+    push_ids(mut out, walk.order)
+    out.push(",\"affected\":")
+    push_ids(mut out, affected)
+    out.push(",\"cycles\":[")
+    for i in 0..cycles.len() {
+        if i > 0 { out.push(", ") }
+        push_ids(mut out, cycles[i])
+    }
+    out.push("]}")
+    out
+}
+
+/// Appends `ids` as the reference prints an array: `[0, 2, 3]`.
+priv fn push_ids(mut out: str, ids: [u64]) {
+    out.push("[")
+    for i in 0..ids.len() {
+        if i > 0 { out.push(", ") }
+        out.push_u64(ids[i])
+    }
+    out.push("]")
+}

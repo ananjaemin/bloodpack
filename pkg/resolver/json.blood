@@ -1,0 +1,165 @@
+/// JSON for `package.json`. Objects keep the order of their fields, because the first condition
+/// of `exports` that is active wins.
+namespace bp_resolver
+
+/// What the resolver asks about a value. It never reads a number or `true`.
+pub enum Json {
+    Object(Vec<Json.Field>)
+    Array(Vec<Json>)
+    Text(str)
+    Null
+    False
+    Other
+}
+
+pub struct Json.Field {
+    pub key: str
+    pub value: Json
+}
+
+/// The first field called `key`.
+pub fn Json.field(v: Json, key: str) -> Option<view Json> {
+    let .Object(fields) = v else { return .None }
+    for i in 0..fields.len() {
+        if fields[i].key == key { return .Some(fields[i].value) }
+    }
+    .None
+}
+
+const MAX_DEPTH: u64 = 128
+
+/// How far the text was read.
+@derive(Copy)
+priv struct Reader { at: u64 = 0 }
+
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == 12 }
+
+/// The next byte that isn't blank, which stays unread.
+priv fn peek(text: str, mut r: Reader) -> Option<u8> {
+    while r.at < text.len() {
+        let c = text.byte(r.at)
+        if !blank(c) { return .Some(c) }
+        r.at += 1
+    }
+    .None
+}
+
+priv fn take(text: str, mut r: Reader) -> Option<u8> {
+    if r.at >= text.len() { return .None }
+    r.at += 1
+    .Some(text.byte(r.at - 1))
+}
+
+priv fn read_hex(text: str, mut r: Reader) -> Option<u32> {
+    let code: u32 = 0
+    for _ in 0..4 {
+        let c = take(text, mut r)?
+        let digit: u8 = if c >= '0' && c <= '9' { c - '0' }
+            else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+            else { return .None }
+        code = code * 16 + digit.to_u32()
+    }
+    .Some(code)
+}
+
+/// The scalar after `\u`. A high surrogate needs a low one next, and no surrogate stands alone.
+priv fn read_scalar(text: str, mut r: Reader) -> Option<u32> {
+    let code = read_hex(text, mut r)?
+    if code >= 0xd800 && code <= 0xdbff {
+        if take(text, mut r)? != '\\' || take(text, mut r)? != 'u' { return .None }
+        let low = read_hex(text, mut r)?
+        if low < 0xdc00 || low > 0xdfff { return .None }
+        return .Some(0x10000 + (code - 0xd800) * 1024 + (low - 0xdc00))
+    }
+    if code >= 0xdc00 && code <= 0xdfff { .None } else { .Some(code) }
+}
+
+priv fn read_string(text: str, mut r: Reader) -> Option<str> {
+    if take(text, mut r)? != '"' { return .None }
+    let out: str = ""
+    let run = r.at
+    loop {
+        let c = take(text, mut r)?
+        if c < 32 { return .None }
+        if c != '"' && c != '\\' { continue }
+        out.push(text[run..r.at - 1])
+        if c == '"' { return .Some(out) }
+        match take(text, mut r)? {
+            'n' => out.push("\n"),
+            'r' => out.push("\r"),
+            't' => out.push("\t"),
+            'b' => out.push_byte(8),
+            'f' => out.push_byte(12),
+            'u' => out.push_scalar(read_scalar(text, mut r)?),
+            '"' => out.push("\""),
+            '\\' => out.push("\\"),
+            '/' => out.push("/"),
+            _ => return .None,
+        }
+        run = r.at
+    }
+}
+
+priv fn read_object(text: str, mut r: Reader, depth: u64) -> Option<Json> {
+    let fields: Vec<Json.Field> = []
+    if peek(text, mut r)? != '}' {
+        loop {
+            peek(text, mut r)?
+            let key = read_string(text, mut r)?
+            if peek(text, mut r)? != ':' { return .None }
+            r.at += 1
+            let value = read_value(text, mut r, depth + 1)?
+            fields.push(Json.Field { key, value })
+            if peek(text, mut r)? == '}' { break }
+            if take(text, mut r)? != ',' { return .None }
+        }
+    }
+    r.at += 1
+    .Some(.Object(fields))
+}
+
+priv fn read_array(text: str, mut r: Reader, depth: u64) -> Option<Json> {
+    let items: Vec<Json> = []
+    if peek(text, mut r)? != ']' {
+        loop {
+            items.push(read_value(text, mut r, depth + 1)?)
+            if peek(text, mut r)? == ']' { break }
+            if take(text, mut r)? != ',' { return .None }
+        }
+    }
+    r.at += 1
+    .Some(.Array(items))
+}
+
+priv fn read_value(text: str, mut r: Reader, depth: u64) -> Option<Json> {
+    if depth > MAX_DEPTH { return .None }
+    let c = peek(text, mut r)?
+    if c == '"' { return .Some(.Text(read_string(text, mut r)?)) }
+    if c == '{' {
+        r.at += 1
+        return read_object(text, mut r, depth)
+    }
+    if c == '[' {
+        r.at += 1
+        return read_array(text, mut r, depth)
+    }
+    let start = r.at
+    while r.at < text.len() {
+        let ch = text.byte(r.at)
+        if blank(ch) || ch == ',' || ch == ']' || ch == '}' { break }
+        r.at += 1
+    }
+    let token: view str = text[start..r.at]
+    if token == "null" { return .Some(.Null) }
+    if token == "false" { return .Some(.False) }
+    if token == "true" || c == '-' || (c >= '0' && c <= '9') { .Some(.Other) } else { .None }
+}
+
+/// The one value in `text`, or `.None` when it isn't JSON.
+pub fn parse_json(text: str) -> Option<Json> {
+    let r = Reader {}
+    let value = read_value(text, mut r, 0)?
+    if peek(text, mut r) is .Some(_) { return .None }
+    .Some(value)
+}

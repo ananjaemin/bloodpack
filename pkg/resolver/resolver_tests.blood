@@ -1,0 +1,460 @@
+namespace bp_resolver
+
+const ALL: str = "js,jsx,json,ts,tsx"
+
+/// Writes files as `[path, text]` under `root`, with their directories.
+priv fn put(root: str, files: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in files {
+        let path = join_path(root, file.0)
+        std.sys.Fs.make_dir_all(parent_path(path) ?? "/")?
+        std.sys.write_text(path, file.1)?
+    }
+}
+
+priv fn metro() -> Session { Session.new(.None, false) }
+
+/// What `/app/index.js` gets for `request` on iOS.
+priv fn ask(mut s: Session, request: str, mode: str) -> str needs { std.sys.Fs } {
+    s.resolve("/app", "/app/index.js", request, "ios", mode) ?? "nothing"
+}
+
+priv fn required(mut s: Session, request: str) -> str needs { std.sys.Fs } { ask(mut s, request, "require") }
+
+/// The target of `sub` in a package with this `exports`.
+priv fn target_of(exports: str, sub: str, mode: str) -> str {
+    let .Some(data) = parse_json("{\"exports\":$exports}") else { return "bad JSON" }
+    exported_path("/p", data, Exports.new(data), sub, mode) ?? "nothing"
+}
+
+test "paths keep Rust's rules for parents, names and joins" {
+    assert parent_path("/a/b") == .Some("/a")
+    assert parent_path("/a") == .Some("/")
+    assert parent_path("/") == .None
+    assert parent_path("/a/./b.js") == .Some("/a")
+    assert parent_path("/a/./lib/b.js") == .Some("/a/./lib")
+    assert file_name("/a/b/") == .Some("b")
+    assert file_name("/a/..") == .None
+    assert join_path("/a", "b") == "/a/b"
+    assert join_path("/", "b") == "/b"
+    assert join_path("/a", "/b") == "/b"
+}
+
+test "a path below another is found by components" {
+    assert below("/a/b/c", "/a") is .Some(rest) && rest == "b/c"
+    assert below("/a/./b", "/a/") is .Some(rest) && rest == "b"
+    assert below("/a", "/a") is .Some(rest) && rest == ""
+    assert below("/ab", "/a") is .None
+}
+
+test "normalize drops dots, doubles and what is above the root" {
+    assert normalize("/a/./b//c/../d/") == "/a/b/d"
+    assert normalize("/../a") == "/a"
+    assert normalize("/a/.hidden") == "/a/.hidden"
+    assert normalize("/a/..") == "/"
+}
+
+test "JSON objects keep the order of their fields" {
+    let .Some(value) = parse_json(" { \"z\" : 1, \"a\" : null, \"m\" : [true, false, -2.5e3] } ") else { fail std.NotFound {} }
+    let .Object(fields) = value else { fail std.NotFound {} }
+    assert [field.key.clone() for field in fields] == ["z", "a", "m"]
+    assert value.field("a") is .Some(found) && found is .Null
+    assert value.field("m") is .Some(found) && found is .Array(items) && items.len() == 3 && items[1] is .False
+    assert value.field("missing") is .None
+}
+
+test "JSON strings decode escapes and surrogate pairs" {
+    assert parse_json("\"a\\n\\t\\\"\\\\\\/\\u00e9\\ud83d\\ude00\"") is .Some(value) && value is .Text(text) && text == "a\n\t\"\\/é😀"
+    assert parse_json("\"\\b\\f\\r\"") is .Some(value) && value is .Text(text) && text == "\u{8}\u{c}\r"
+}
+
+test "broken JSON has no value" {
+    for text in ["", "{", "[1,]", "{\"a\" 1}", "{\"a\":1,}", "\"\\ud83d\"", "\"\\ude00\"", "\"\\ud83dx\"", "\"\\x\"", "\"\n\"", "{} {}", "nul", "\"open"] {
+        assert parse_json(text) is .None
+    }
+}
+
+test "JSON deeper than the limit is refused" {
+    let deep: str = ""
+    for _ in 0..128 { deep.push("[") }
+    for _ in 0..128 { deep.push("]") }
+    assert parse_json(deep) is .Some(_)
+    assert parse_json("[[$deep]]") is .None
+}
+
+test "exports finds exact keys, then the most specific pattern" {
+    let exports = "{\"./*\":\"./any/*.js\",\"./lib/*\":\"./lib/*.js\",\"./lib/*.css\":\"./css/*.css\",\"./lib/a\":\"./exact.js\"}"
+    assert target_of(exports, "./lib/a", "import") == "/p/./exact.js"
+    assert target_of(exports, "./lib/b", "import") == "/p/./lib/b.js"
+    assert target_of(exports, "./lib/b.css", "import") == "/p/./css/b.css"
+    assert target_of(exports, "./c/d", "import") == "/p/./any/c/d.js"
+    assert target_of(exports, "./", "import") == "nothing"
+    assert target_of(exports, ".", "import") == "nothing"
+}
+
+test "a pattern replaces every star of its target" {
+    assert target_of("{\"./*\":\"./*/*.js\"}", "./a", "import") == "/p/./a/a.js"
+}
+
+test "the first active condition wins in the order of the file" {
+    let exports = "{\"node\":\"./node.js\",\"import\":\"./esm.js\",\"require\":\"./cjs.js\",\"react-native\":\"./rn.js\",\"default\":\"./any.js\"}"
+    assert target_of(exports, ".", "import") == "/p/./esm.js"
+    assert target_of(exports, ".", "require") == "/p/./cjs.js"
+    assert target_of("{\"react-native\":\"./rn.js\",\"import\":\"./esm.js\"}", ".", "import") == "/p/./rn.js"
+    assert target_of("{\"default\":\"./any.js\",\"import\":\"./esm.js\"}", ".", "import") == "/p/./any.js"
+    assert target_of("{\"node\":\"./node.js\"}", ".", "import") == "nothing"
+}
+
+test "nested conditions fall through unless a target is blocked" {
+    assert target_of("{\"import\":{\"node\":\"./n.js\"},\"default\":\"./d.js\"}", ".", "import") == "/p/./d.js"
+    assert target_of("{\"import\":null,\"default\":\"./d.js\"}", ".", "import") == "nothing"
+    assert target_of("[\"bad\",{\"node\":\"./n.js\"},\"./d.js\"]", ".", "import") == "/p/./d.js"
+    assert target_of("[]", ".", "import") == "nothing"
+}
+
+test "array index keys block their object" {
+    assert target_of("{\"0\":\"./a.js\",\"default\":\"./d.js\"}", ".", "import") == "nothing"
+    assert target_of("{\"4294967294\":\"./a.js\",\"default\":\"./d.js\"}", ".", "import") == "nothing"
+    assert target_of("{\"4294967295\":\"./a.js\",\"default\":\"./d.js\"}", ".", "import") == "/p/./d.js"
+    assert target_of("{\"01\":\"./a.js\",\"default\":\"./d.js\"}", ".", "import") == "/p/./d.js"
+}
+
+test "subpaths and conditions do not mix" {
+    assert target_of("{\".\":\"./a.js\",\"import\":\"./b.js\"}", ".", "import") == "nothing"
+}
+
+test "targets and captures stay inside the package" {
+    for path in ["./../a.js", "./x/../a.js", "./node_modules/a.js", "./NODE_modules/a.js", "./a\\\\b.js", "a.js", "/a.js"] {
+        assert target_of("\"$path\"", ".", "import") == "nothing"
+    }
+    let any = "{\"./*\":\"./src/*\"}"
+    assert target_of(any, "./a/../b", "import") == "nothing"
+    assert target_of(any, "./node_modules/b", "import") == "nothing"
+    assert target_of(any, "./a/b", "import") == "/p/./src/a/b"
+}
+
+test "platform files outrank native and plain ones" {
+    provide { std.sys.MemFs } {
+        put("/app", [("a.ts", ""), ("a.native.ts", ""), ("a.ios.ts", ""), ("a.js", ""), ("b.ts", ""), ("b.native.ts", ""), ("c.ts", ""), ("c.js", "")])?
+        let s = Session.new(.Some("ts,js"), false)
+        assert required(mut s, "./a") == "/app/a.ios.ts"
+        assert s.resolve("/app", "index.js", "./a", "android", "require") == .Some("/app/a.native.ts")
+        assert required(mut s, "./b") == "/app/b.native.ts"
+        assert required(mut s, "./c") == "/app/c.ts"
+        assert required(mut s, "./c.js") == "/app/c.js"
+        assert required(mut s, "./C") == "nothing"
+        let first = Session.new(.Some(ALL), false)
+        assert required(mut first, "./c") == "/app/c.js"
+        assert required(mut first, "./a") == "/app/a.js"
+    }
+}
+
+test "directories come after files and use their manifest" {
+    provide { std.sys.MemFs } {
+        put("/app", [("card.js", ""), ("card/index.ios.js", ""), ("list/package.json", "{\"main\":\"./src\"}"), ("list/src/index.js", "")])?
+        let s = metro()
+        assert required(mut s, "./card") == "/app/card.js"
+        assert required(mut s, "./card/") == "/app/card/index.ios.js"
+        assert required(mut s, "./list") == "/app/list/src/index.js"
+        assert s.resolve("/app", "/app/card/index.js", "..", "ios", "require") is .None
+        assert s.resolve("/app", "/app/card/index.js", "../list", "ios", "require") == .Some("/app/list/src/index.js")
+    }
+}
+
+test "a broken package entry stops the search with a warning" {
+    provide { std.sys.MemFs } {
+        put("/app", [("node_modules/p/package.json", "{\"main\":\"gone\"}"), ("node_modules/p/index.js", "")])?
+        let s = metro()
+        assert required(mut s, "p") == "nothing"
+        assert s.take_warnings() == ["Invalid package entry in /app/node_modules/p/package.json"]
+        assert s.take_warnings().is_empty()
+    }
+}
+
+test "packages come from the nearest node_modules" {
+    provide { std.sys.MemFs } {
+        put("/", [("node_modules/p/index.js", ""), ("node_modules/@s/q/lib/x.js", ""), ("app/node_modules/p/index.js", ""), ("node_modules/single.js", "")])?
+        let s = metro()
+        assert required(mut s, "p") == "/app/node_modules/p/index.js"
+        assert required(mut s, "@s/q/lib/x") == "/node_modules/@s/q/lib/x.js"
+        assert required(mut s, "single") == "/node_modules/single.js"
+        assert required(mut s, "@s") == "nothing"
+    }
+}
+
+test "package maps redirect files, packages and the entry" {
+    provide { std.sys.MemFs } {
+        put("/app", [
+            ("package.json", "{\"browser\":{\"fs\":false,\"old\":\"new\",\"./a.js\":\"./b.js\",\"./gone\":false,\"local\":\"./b\"}}"),
+            ("a.js", ""), ("b.js", ""), ("node_modules/new/index.js", ""),
+            ("node_modules/p/package.json", "{\"main\":\"main.js\",\"browser\":{\"./main.js\":\"./web.js\",\"x\":\"./web.js\"},\"react-native\":{\"./main.js\":\"./rn.js\",\"x\":null}}"),
+            ("node_modules/p/main.js", ""), ("node_modules/p/web.js", ""), ("node_modules/p/rn.js", ""), ("node_modules/x/index.js", ""),
+        ])?
+        let s = metro()
+        assert required(mut s, "fs") == EMPTY_MODULE
+        assert required(mut s, "./gone") == EMPTY_MODULE
+        assert required(mut s, "old") == "/app/node_modules/new/index.js"
+        assert required(mut s, "local") == "/app/b.js"
+        assert required(mut s, "./a") == "/app/b.js"
+        assert required(mut s, "p") == "/app/node_modules/p/rn.js"
+        // The null in react-native hides the entry in browser.
+        assert s.resolve("/app", "/app/node_modules/p/main.js", "x", "ios", "require") == .Some("/app/node_modules/x/index.js")
+    }
+}
+
+test "the empty module starts with NUL" {
+    let bytes: [u8] = EMPTY_MODULE
+    assert bytes.len() == 13 && bytes[0] == 0 && EMPTY_MODULE.ends_with("rattle:empty")
+}
+
+test "an absolute redirect of a package is refused with a warning" {
+    provide { std.sys.MemFs } {
+        put("/app", [("package.json", "{\"browser\":{\"p\":\"/app/b.js\"}}"), ("b.js", "")])?
+        let s = metro()
+        assert required(mut s, "p") == "nothing"
+        assert s.take_warnings() == ["Absolute redirect of p in /app/package.json"]
+    }
+}
+
+test "exports pick the file by mode and fall back to the files" {
+    provide { std.sys.MemFs } {
+        put("/app/node_modules/p", [
+            ("package.json", "{\"main\":\"old.js\",\"exports\":{\".\":{\"import\":\"./esm.js\",\"require\":\"./cjs.js\"},\"./gone\":\"./gone.js\"}}"),
+            ("esm.js", ""), ("cjs.js", ""), ("old.js", ""), ("private.js", ""),
+        ])?
+        let s = metro()
+        assert ask(mut s, "p", "import") == "/app/node_modules/p/esm.js"
+        assert ask(mut s, "p", "require") == "/app/node_modules/p/cjs.js"
+        assert required(mut s, "p/private") == "/app/node_modules/p/private.js"
+        assert required(mut s, "p/gone") == "nothing"
+    }
+}
+
+test "closest mode lets a nested manifest hide exports and maps before them" {
+    provide { std.sys.MemFs } {
+        put("/app/node_modules/p", [
+            ("package.json", "{\"exports\":{\"./lib\":\"./esm.js\",\"./a\":\"./a-exported.js\",\"./b\":\"./b-exported.js\"},\"browser\":{\"./a\":\"./b\"}}"),
+            ("lib/package.json", "{\"main\":\"inner.js\"}"), ("lib/inner.js", ""), ("esm.js", ""), ("a-exported.js", ""), ("b-exported.js", ""),
+        ])?
+        let s = metro()
+        assert required(mut s, "p/lib") == "/app/node_modules/p/esm.js"
+        assert required(mut s, "p/a") == "/app/node_modules/p/a-exported.js"
+        let expo = Session.new(.None, true)
+        assert required(mut expo, "p/lib") == "/app/node_modules/p/lib/inner.js"
+        assert required(mut expo, "p/a") == "/app/node_modules/p/b-exported.js"
+    }
+}
+
+test "runtime aliases lead to their packages" {
+    provide { std.sys.MemFs } {
+        put("/app/node_modules", [
+            ("@babel/runtime/package.json", "{\"exports\":{\"./helpers/*\":\"./helpers/*.js\"}}"), ("@babel/runtime/helpers/extends.js", ""),
+            ("metro-runtime/src/modules/asyncRequire.js", ""),
+        ])?
+        let s = metro()
+        assert s.resolve("/app", "/app/.", "metro:babel-runtime/helpers/extends", "ios", "require")
+            == .Some("/app/node_modules/@babel/runtime/helpers/extends.js")
+        assert s.resolve("/app", ".", "metro:runtime/src/modules/asyncRequire", "ios", "require")
+            == .Some("/app/node_modules/metro-runtime/src/modules/asyncRequire.js")
+    }
+}
+
+test "siblings are allowed where no package map applies" {
+    provide { std.sys.MemFs } {
+        put("/app", [
+            ("package.json", "{\"browser\":{\"fs\":false}}"), ("src/a.js", ""), ("node_modules/plain/package.json", "{\"main\":\"a.js\"}"),
+            ("node_modules/bare/a.js", ""),
+        ])?
+        let s = metro()
+        assert !s.allow_siblings("/app/src")
+        assert s.allow_siblings("/app/node_modules/plain")
+        assert s.allow_siblings("/app/node_modules/bare")
+        assert !s.allow_siblings("src")
+    }
+}
+
+test "a snapshot answers from memory until reset" {
+    provide { std.sys.MemFs } {
+        put("/app", [("a.ts", "")])?
+        let s = metro()
+        assert required(mut s, "./a") == "/app/a.ts"
+        let scans = s.scans()
+        put("/app", [("a.js", "")])?
+        assert required(mut s, "./a") == "/app/a.ts"
+        assert s.scans() == scans
+        s.reset()
+        assert s.scans() == 0
+        assert required(mut s, "./a") == "/app/a.js"
+    }
+}
+
+test "relative importers follow the working directory" {
+    provide { std.sys.MemFs } {
+        put("/", [("one/a.js", ""), ("two/a.js", "")])?
+        let s = metro()
+        assert s.resolve("/one", "index.js", "./a", "ios", "import") == .Some("/one/a.js")
+        assert s.resolve("/two", "index.js", "./a", "ios", "import") == .Some("/two/a.js")
+    }
+}
+
+test "observations name every input once" {
+    provide { std.sys.MemFs } {
+        put("/app", [("a.js", ""), ("node_modules/p/package.json", "{}"), ("node_modules/p/index.js", "")])?
+        let s = metro()
+        assert required(mut s, "p") == "/app/node_modules/p/index.js"
+        let text = s.observations_text()
+        let lines = text.lines()
+        for line in [
+            "N\t/node_modules", "F\t/app/node_modules/p/index.js",
+            "F\t/app/node_modules/p/package.json", "N\t/app/package.json",
+        ] { assert lines.contains(line) }
+        let listed = [line.clone() for line in lines if line.starts_with("L\t")]
+        assert listed.len() == 2
+        assert listed[0].starts_with("L\t/app/node_modules/p\tpackage.json/")
+        assert listed[1].starts_with("L\t/app/node_modules\tp/")
+        assert s.observations_text() == text
+    }
+}
+
+/// A directory of its own, spelled without links.
+priv fn real_root(t: std.r#test.TempDir) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.resolve(t.path())?
+}
+
+test "files are found behind links, and broken links fall through" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bp-links")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = real_root(t)?
+        put(root, [("store/p/index.js", ""), ("app/index.js", ""), ("app/a.ts", ""), ("app/dir.js/x", "")])?
+        std.sys.Fs.make_dir_all("$root/app/node_modules")?
+        std.sys.Fs.symlink("../../store/p", "$root/app/node_modules/p")?
+        std.sys.Fs.symlink("gone.js", "$root/app/a.js")?
+        std.sys.Fs.symlink("../store/p/index.js", "$root/app/link.js")?
+        std.sys.Fs.symlink("a.ts", "$root/app/dir.ts")?
+        let s = metro()
+        assert s.resolve(root, "app/index.js", "p", "ios", "import") == .Some("$root/store/p/index.js")
+        assert s.resolve(root, "app/index.js", "./a", "ios", "import") == .Some("$root/app/a.ts")
+        assert s.resolve(root, "app/index.js", "./link", "ios", "import") == .Some("$root/store/p/index.js")
+        assert s.resolve(root, "app/index.js", "./dir", "ios", "import") == .Some("$root/app/a.ts")
+    }
+}
+
+test "the case of a name must match the disk" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bp-case")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = real_root(t)?
+        put(root, [("App.tsx", ""), ("app.json", ""), ("Button.js", "")])?
+        let s = metro()
+        assert s.resolve(root, "index.js", "./App", "ios", "import") == .Some("$root/App.tsx")
+        assert s.resolve(root, "index.js", "./app", "ios", "import") == .Some("$root/app.json")
+        assert s.resolve(root, "index.js", "./button", "ios", "import") is .None
+        assert s.resolve(root, "index.js", "./Button.JS", "ios", "import") is .None
+    }
+}
+
+test "digests of names equal those of Rattlepack" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bp-names")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = real_root(t)?
+        put(root, [("a.js", ""), ("a.ios.js", ""), ("b.ts", ""), ("lib/x", ""), (".watchman-cookie-1", "")])?
+        std.sys.Fs.symlink("a.js", "$root/l.js")?
+        let s = metro()
+        assert s.resolve(root, "x.js", "./a", "ios", "import") == .Some("$root/a.ios.js")
+        s.record_names(root)
+        assert s.observations_text().lines()[0] == "L\t$root\ta/16354452243524825656//17397404265428846357"
+        assert same_names(root, "a/16354452243524825656//17397404265428846357")
+        assert !same_names(root, "a/16354452243524825656//1")
+        assert !same_names(root, "")
+    }
+}
+
+test "an unknown digest stays unknown" {
+    let names = Names.new()
+    names.probe("a")
+    names.add("a.js", 0)
+    names.add("a.ts", 7)
+    names.add("b.js", 7)
+    assert names.text() == "a/0"
+}
+
+/// A table with one row for each `(kind, path, names)`, as the disk is now.
+priv fn save(rows: Vec<(u32, str, str)>) -> Vec<u8> needs { std.sys.Fs } {
+    let records: Vec<u8> = []
+    let paths: Vec<u8> = []
+    let lists: Vec<u8> = []
+    for row in rows {
+        let now: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(row.1))?) } catch { std.sys.IoError { .. } => .None }
+        let numbers: [u64; 4] = if now is .Some(st) { [st.inode, st.len, st.modified.ns.to_u64(), st.changed.ns.to_u64()] } else { [0, 0, 0, 0] }
+        for number in numbers { records.push_u64_le(number) }
+        records.push_u32_le(paths.len().to_u32())
+        records.push_u32_le(lists.len().to_u32())
+        records.push_u32_le(row.0)
+        records.push_u32_le(0)
+        paths.push_bytes(row.1)
+        paths.push(0)
+        lists.push_bytes(row.2)
+        lists.push(0)
+    }
+    let out: Vec<u8> = []
+    out.push_u64_le(HEADER + records.len() + paths.len() + lists.len())
+    out.push_u64_le(rows.len())
+    out.push_u64_le(paths.len())
+    out.push_bytes(records)
+    out.push_bytes(paths)
+    out.push_bytes(lists)
+    out
+}
+
+/// The rows of an answer with their ANSWERS.
+priv fn verdicts(data: [u8]) -> Vec<str> needs { std.sys.Fs } {
+    let .Some(text) = check_inputs(data) else { return ["broken"] }
+    [line[..3].clone() for line in text.lines()]
+}
+
+test "check_inputs tells harmless changes from the others" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bp-inputs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = real_root(t)?
+        put(root, [("a.js", ""), ("b.js", ""), ("gone.js", ""), ("same.js", ""), ("dir/x.js", ""), ("other/x.js", "")])?
+        let s = metro()
+        s.resolve(root, "$root/dir/index.js", "./x", "ios", "import")
+        s.resolve(root, "$root/other/index.js", "./x", "ios", "import")
+        let listed = [line.split("\t") for line in s.observations_text().lines() if line.starts_with("L\t")]
+        assert listed.len() == 2
+        let data = save([
+            (FILE, "$root/same.js", ""), (FILE, "$root/a.js", ""), (FILE, "$root/b.js", ""), (FILE, "$root/gone.js", ""), (FILE, "$root/new.js", ""),
+            (LISTING, "$root/dir", listed[0][2].clone()), (LISTING, "$root/other", listed[1][2].clone()), (DIRECTORY, root.clone(), ""),
+        ])
+        assert check_inputs(data) == .Some("")
+        std.sys.write_text("$root/a.js", "edited")?
+        std.sys.Fs.remove("$root/b.js")?
+        std.sys.Fs.symlink("a.js", "$root/b.js")?
+        std.sys.Fs.remove("$root/gone.js")?
+        put(root, [("new.js", ""), ("dir/unrelated.js", ""), ("other/x.ios.js", "")])?
+        assert verdicts(data) == ["1 1", "2 0", "3 0", "4 0", "5 1", "6 0", "7 1"]
+        let st = std.sys.Fs.stat("$root/a.js")?
+        let lines = (check_inputs(data) ?? "").lines()
+        assert lines[0] == "1 1 ${st.inode} 6 ${st.modified.ns} ${st.changed.ns}"
+        assert lines[2] == "3 0 0 0 0 0"
+    }
+}
+
+test "check_inputs refuses a broken table" {
+    provide { std.sys.Host } {
+        let data = save([(FILE, "/bin/../bin/../bin/../bin", "")])
+        assert check_inputs(data) == .Some("")
+        assert check_inputs(data[..23]) is .None
+        assert check_inputs(data[..data.len() - 1]) is .None
+        for at in [0u64, 8, 16, HEADER + 32] {
+            let broken = data.clone()
+            broken[at + 2] = 1
+            assert check_inputs(broken) is .None
+        }
+        let open = data.clone()
+        open[data.len() - 1] = 'x'
+        assert check_inputs(open) is .None
+    }
+}

@@ -1,0 +1,201 @@
+/// Compares the inputs of an earlier build with the disk. The caller saves them as a table of
+/// numbers followed by the paths, so that nothing has to be parsed.
+namespace bp_resolver
+
+const HEADER: u64 = 24
+const RECORD: u64 = 48
+
+const DIRECTORY: u32 = 0
+const FILE: u32 = 1
+const LISTING: u32 = 2
+
+/// One row. An absent file has no inode. A directory that changed during the build has no time of
+/// change, so its names are compared. `path` is a place in the paths after the rows, and `names`
+/// one in the lists after the paths.
+@derive(Copy)
+priv struct Record {
+    inode: u64
+    size: u64
+    modified: u64
+    changed: u64
+    path: u64
+    names: u64
+    kind: u32
+}
+
+priv fn record_at(data: [u8], at: u64) -> Record {
+    Record {
+        inode: data.load_u64_le(at),
+        size: data.load_u64_le(at + 8),
+        modified: data.load_u64_le(at + 16),
+        changed: data.load_u64_le(at + 24),
+        path: data.load_u32_le(at + 32).to_u64(),
+        names: data.load_u32_le(at + 36).to_u64(),
+        kind: data.load_u32_le(at + 40),
+    }
+}
+
+@overflow(wrap)
+priv fn mix(start: u64, text: str) -> u64 {
+    let hash = start
+    let bytes: [u8] = text
+    for byte in bytes { hash = (hash ^ byte.to_u64()) * 0x100000001b3 }
+    hash
+}
+
+@overflow(wrap)
+priv fn finish(start: u64) -> u64 {
+    let hash = start
+    hash = (hash ^ (hash >> 33)) * 0xff51afd7ed558ccd
+    hash = (hash ^ (hash >> 33)) * 0xc4ceb9fe1a85ec53
+    hash ^ (hash >> 33)
+}
+
+/// A name in `dir`, whether that is a directory and where a link leads. A build through a link
+/// also records what it found behind it. Zero is unknown.
+priv fn entry_digest(dir: str, entry: std.sys.DirEntry) -> u64 needs { std.sys.Fs } {
+    let hash = mix(0xcbf29ce484222325, entry.name)
+    match entry.kind {
+        .Dir => hash = mix(hash, "/"),
+        .Symlink => {
+            let target = try { std.sys.Fs.read_link(join_path(dir, entry.name))? } catch { std.sys.IoError { .. } => return 0 }
+            hash = mix(mix(hash, "//"), target)
+        }
+        .File | .Other => {},
+    }
+    finish(hash)
+}
+
+/// What the resolver saw in a directory. It looks for `button`, `button.js`, `button.ios.js` and
+/// so on, so for each stem this has a digest of the names that are the stem or start with it and a
+/// dot. Other names cannot change an answer. The empty stem stands for every name. Zero never
+/// equals another digest.
+pub struct Names {
+    priv stems: Map<str, u64>
+}
+
+pub fn Names.new() -> Names { Names { stems: Map.new() } }
+
+pub fn Names.probe(mut names: Names, stem: str) {
+    if !names.stems.contains_str(stem) { names.stems.insert(stem.clone(), 1) }
+}
+
+@overflow(wrap)
+priv fn count_name(mut names: Names, stem: str, digest: u64) {
+    let .Some(at) = names.stems.index_of_str_opt(stem) else { return }
+    names.stems.with_value_mut(at) { mut sum =>
+        sum = if sum == 0 || digest == 0 { 0 } else { sum + digest }
+    }
+}
+
+/// Counts a name of the directory. The order of the names does not matter.
+pub fn Names.add(mut names: Names, name: str, digest: u64) {
+    // Watchman writes one for a moment whenever a tool asks for changes.
+    if name.starts_with(".watchman-cookie-") { return }
+    count_name(mut names, "", digest)
+    count_name(mut names, name, digest)
+    for at in 1..name.len() {
+        if name.byte(at) == '.' { count_name(mut names, name[..at], digest) }
+    }
+}
+
+/// `STEM/DIGEST` for each stem, with a slash between them. No name has a slash.
+pub fn Names.text(names: Names) -> str {
+    let out: str = ""
+    names.stems.for_each { stem, sum =>
+        if !out.is_empty() { out.push("/") }
+        out.push(stem)
+        out.push("/")
+        out.push_u64(sum)
+    }
+    out
+}
+
+/// Whether the directory still has the names in `saved`, an earlier `text`.
+priv fn same_names(dir: str, saved: str) -> bool needs { std.sys.Fs } {
+    let fields = saved.split("/")
+    if fields.len() % 2 != 0 { return false }
+    let names = Names.new()
+    for i in 0..fields.len() / 2 { names.probe(fields[i * 2]) }
+    let listing = try { std.sys.Fs.list_lossless(dir)? } catch { std.sys.IoError { .. } => return false }
+    if !listing.invalid.is_empty() { return false }
+    for entry in listing.entries { names.add(entry.name, entry_digest(dir, entry)) }
+    for i in 0..fields.len() / 2 {
+        let sum = std.num.parse_u64(fields[i * 2 + 1]) ?? 0
+        if sum == 0 || names.stems.get_cloned_str(fields[i * 2]) != .Some(sum) { return false }
+    }
+    true
+}
+
+/// The bytes that start here and end before the next NUL.
+priv fn bytes_at(data: [u8], start: u64) -> Option<[u8]> {
+    if start >= data.len() { return .None }
+    let end = data.find_byte(start, data.len(), 0)
+    if end == data.len() { .None } else { .Some(data[start..end]) }
+}
+
+priv fn text_at(data: [u8], start: u64) -> Option<str> {
+    (try std.bytes.to_str(bytes_at(data, start)?)).ok()
+}
+
+/// Validates a 24-byte `check` table header and returns the total byte length of the table
+/// (including the 24-byte header), or `.None` if malformed. Callers should read only this many
+/// bytes from stdin so any trailing serialized cache payload is never touched.
+pub fn check_inputs_table_bytes(header: [u8]) -> Option<u64> {
+    if header.len() < HEADER { return .None }
+    let bytes = header.load_u64_le(0)
+    let count = header.load_u64_le(8)
+    let width = header.load_u64_le(16)
+    if bytes <= HEADER { return .None }
+    let body = bytes - HEADER
+    if count > body / RECORD { return .None }
+    let paths = count * RECORD
+    if width > body - paths { return .None }
+    .Some(bytes)
+}
+
+/// Reads a table, which begins with its size, its number of rows and the size of its paths. Answers
+/// a line `ROW ANSWERS INODE SIZE MODIFIED CHANGED` for each input that differs, or `.None` for a
+/// broken table. ANSWERS is 1 if the resolver would still answer every request as before.
+pub fn check_inputs(data: [u8]) -> Option<str> needs { std.sys.Fs } {
+    let .Some(bytes) = check_inputs_table_bytes(data) else { return .None }
+    if bytes > data.len() { return .None }
+    let count = data.load_u64_le(8)
+    let width = data.load_u64_le(16)
+    let table = data[HEADER..bytes]
+    let paths = count * RECORD
+    let lists = paths + width
+    // Every path and listing string must end inside its own region.
+    if table[table.len() - 1] != 0 { return .None }
+    let path_region = table[paths..lists]
+    let list_region = table[lists..table.len()]
+    let out: str = ""
+    for row in 0..count {
+        let old = record_at(table, row * RECORD)
+        let path = std.path.OsPath.from_bytes(bytes_at(path_region, old.path)?)
+        let now = try { std.sys.Fs.stat_follow_os(path)? } catch {
+            std.sys.IoError { .. } => {
+                if old.inode != 0 { out.push("$row 0 0 0 0 0\n") }
+                continue
+            }
+        }
+        let modified = now.modified.ns.to_u64()
+        let changed = now.changed.ns.to_u64()
+        if now.inode == old.inode && now.len == old.size && modified == old.modified && changed == old.changed { continue }
+        let directory = now.kind is .Dir && now.inode == old.inode
+        let names = false
+        if old.kind == LISTING && directory {
+            names = same_names(text_at(path_region, old.path)?, text_at(list_region, old.names)?)
+        }
+        // A link in place of the file would change the path of the module.
+        let file = old.kind == FILE && old.inode != 0 && is_plain_file(path)
+        let same = bp_graph.same_answers(old.kind == FILE, old.kind == LISTING, old.kind == DIRECTORY, file, directory, names)
+        let answers: u64 = if same { 1 } else { 0 }
+        out.push("$row $answers ${now.inode} ${now.len} $modified $changed\n")
+    }
+    .Some(out)
+}
+
+priv fn is_plain_file(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_os(path)?.kind is .File } catch { std.sys.IoError { .. } => false }
+}
