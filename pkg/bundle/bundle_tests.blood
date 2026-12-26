@@ -799,3 +799,273 @@ test "a real Hermes compiler takes an assembled bundle" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Regular expressions of require.context
+
+priv fn regex_hits(pattern: str, flags: str, texts: Vec<str>) -> str fails { BundleError } {
+    let re = compile_js_regex(pattern, flags)?
+    std.text.join([text.clone() for text in texts if re.is_match(text)], " ")
+}
+
+priv fn regex_error(pattern: str, flags: str) -> str {
+    try { let _ = compile_js_regex(pattern, flags)?; "ok" } catch { BundleError { message } => message }
+}
+
+test "expressions of Metro and Expo Router pick files" {
+    let files: Vec<str> = ["./index.tsx", "./a.test.tsx", "./(tabs)/_layout.ts", "./b.spec.ts", "./+html.tsx", "./api+api.ts", "./README.md", "./x/[id].JS"]
+    assert regex_hits(r"^(?!.*\.(test|spec)\.).*\.tsx?$", "", files)? == "./index.tsx ./(tabs)/_layout.ts ./+html.tsx ./api+api.ts"
+    assert regex_hits(r"^(?:\.\/)(?!(?:(?:(?:.*\+api)|(?:\+(html|native-intent))))\.[tj]sx?$).*(?:\.android|\.web)?\.[tj]sx?$", "", files)? == "./index.tsx ./a.test.tsx ./(tabs)/_layout.ts ./b.spec.ts"
+    assert regex_hits(r"\[[^\]]+\]\.js$", "i", files)? == "./x/[id].JS"
+    assert regex_hits(r"\[[^\]]+\]\.js$", "", files)? == ""
+    assert regex_hits(".*", "", files)? == std.text.join(files, " ")
+    assert regex_hits(r"^\.\/[a-z0-9_.-]{5,9}$", "gy", files)? == "./index.tsx ./b.spec.ts"
+    assert regex_hits(r"^\.\/(?=x\/).*", "", files)? == "./x/[id].JS"
+}
+
+test "bad and unsupported expressions are refused" {
+    assert regex_error("(a", "") == "/(a/: unterminated group"
+    for pattern in ["a)", "[a", "*a", "a**", "a{2,1}", "[z-a]", "\\", "(?<1>a)", "^*", "{2}", "(?:a", "(?x)", r"(?<=a)b", r"(?<!a)b", r"(a)\1", r"\k<a>", r"\07", r"(?i:a)", "a{99999}", "(?:){900000}"] {
+        assert regex_error(pattern, "").starts_with("/$pattern/: ")
+    }
+    for pattern in [r"\-", r"\p{L}", "a{", "]", r"\u{110000}", r"(?=a)*", r"[\d-z]", r"\xZ"] {
+        assert regex_error(pattern, "u") != "ok"
+    }
+    for flags in ["x", "v", "ii", "uiu"] { assert regex_error("a", flags) == "/a/$flags: invalid or unsupported flags" }
+    let deep: str = ""
+    for _ in 0..5000 { deep.push("(") }
+    assert regex_error(deep, "").ends_with("groups nest too deeply")
+}
+
+@timeout(ms: 20000)
+test "no expression takes exponential time" {
+    let text: str = ""
+    for _ in 0..2000 { text.push("a") }
+    text.push("!")
+    for pattern in ["(a+)+$$", "^(a*)*$$", "^(a|a)*$$", "(a|aa)+$$", "((a+)+)+$$", "(.*a){12}$$", "^(?=(a+)+$$)", "(?:(?!(a+)+$$)a)*$$b", "(a?){500}$$b"] {
+        assert !compile_js_regex(pattern, "")?.is_match(text)
+    }
+    assert compile_js_regex("^(a+)+!$$", "")?.is_match(text)
+}
+
+/// Each pattern with its flags. Node has to answer as `is_match` does, or refuse the pattern too.
+priv fn regex_cases() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for pattern in [
+        "", "a", "a|b", "|a", "^$$", "^a*$$", "^a+?$$", "^a??b$$", "^a{2}$$", "^a{2,}$$", "^a{1,2}?$$", "^(ab|c)+$$", "^(?:ab|c){2,3}$$",
+        "a{", "^a{,2}$$", "^a{x}$$", "]", "}", "[]", "[^]", "^[^a]$$", "[a-c-e]", "[-a]", "[a-]", r"[\d-z]", r"[a-\d]", r"^[\w-]+$", r"^\w+$", r"^\W+$",
+        r"\d", r"\D", r"\s", r"\S", r"^[\S]$", r"^[^\s]$", r"\t", r"\n", r"\r", r"\v|\f", r"\0", r"[\b]", r"\cJ", r"\bab\b", r"\Bb", r"^.$", r"^..$", r"a.b", r"^b", r"a$",
+        r"\x41", r"\x4", r"\u0041", r"\u004", r"\u{61}", r"\uD83D\uDE00", r"^[\uD83D\uDE00]$", "^😀$$", "^[😀]$$", r"\-\+\(\/\a", r"\.", r"\/", r"\\",
+        "(?=a)*b", "(?=ab)a", "(?!ab)a", "^(?!.*b)", "^(?=.*b)(?!.*c).*$$", "(?!(?!a))", "(?=a(?!b))a", "(?<n>a)b", "(?<n>a)(?<n>b)", "((a)|(b))*c", "(?:)*", "(a*)*b", "(a*)+$$", "(?:a|)+b$$",
+        "é", "É", "σ", "ς", "[à-ý]", "ſ", "ß", "K", "\u{212a}", "k", "[^k]", r"[^\W]", "[A-C]", "[Z-a]", "İ", "ı", "𐐨",
+        "(", ")", "a**", "+", "a{2}{3}", "a{3,2}", "[b-a]", "(?", "(?a)", "^+", r"\b+",
+    ] {
+        for flags in ["", "i", "u", "iu", "m", "s", "g"] {
+            // Not supported: with `u`, letters such as `ſ` and the Kelvin sign fold into ASCII.
+            if flags == "iu" && pattern is "ſ" | "K" | "\u{212a}" | "k" | "[^k]" | r"[^\W]" | r"^[\w-]+$" | r"^\w+$" | r"^\W+$" { continue }
+            out.push((pattern.clone(), flags.clone()))
+        }
+    }
+    out
+}
+
+@timeout(ms: 60000)
+test "expressions match as in Node" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("bp-regex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let texts: Vec<str> = ["", "a", "b", "A", "ab", "aab", "aaa", "abc", "cab", "a b", "a-b", "a{", "a{x}", "a{,2}", "}", "]", "a\nb", "b\ra", "\n", "a\u{2028}b", "\t", "\u{b}", "\u{0}", "\u{8}",
+            "1", "9z", "x4", "u004", "uuu", "-+(/a", ".", "/", "\\", "😀", "a😀", "é", "É", "σ", "ς", "Σ", "ſ", "s", "ß", "SS", "K", "k", "\u{212a}", "İ", "i", "ı", "I", "𐐨", "𐐀", "\u{a0}", "\u{feff}", "_", "Z", "c", "aaab!"]
+        let source = CHECK.clone()
+        source.push("const texts = ${std.json.encode(texts)};\nfor (const [pattern, flags, want] of [\n")
+        for (pattern, flags) in regex_cases() {
+            let want: str = "null"
+            if (try compile_js_regex(pattern, flags)) is .Ok(re) {
+                want = "\""
+                for text in texts { want.push(if re.is_match(text) { "1" } else { "0" }) }
+                want.push("\"")
+            }
+            source.push("[${std.json.encode(pattern)},${std.json.encode(flags)},$want],\n")
+        }
+        source.push(r#"]) {
+  let re = null;
+  try { re = new RegExp(pattern, flags.replace('g', '')); } catch {}
+  const got = re && texts.map(text => re.test(text) ? '1' : '0').join('');
+  assert.equal(want, got, '/' + pattern + '/' + flags);
+}
+console.log('ok');
+"#)
+        assert run_node(dir.path(), "regex.js", source)? == "ok\n"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// require.context
+
+priv fn context_keys(m: ContextModule) -> str { std.text.join([e.request.clone() for e in m.entries], " ") }
+
+priv fn put_all(root: str, files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in files { put_bytes(std.path.join(root, file), file)? }
+}
+
+test "a context key keeps its fields apart" {
+    assert context_request_key("./a", true, r"\.js$", "i", "sync") == r#"__bp_context:"./a"|true|"\\.js$"|"i"|"sync""#
+    assert context_request_key("a\"|", false, "", "", "lazy") == r#"__bp_context:"a\"|"|false|""|""|"lazy""#
+}
+
+test "a context has the files that an import could load" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bp-context")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let app = "$root/app"
+        put_all(app, ["index.js", "b.ios.tsx", "b.android.tsx", "tab/a.ts", "tab/deep/z.mjs", "data.json", "README.md", "__tests__/index.js", "tab/__tests__/x.js", ".git/hook.js", ".hg/a.js", ".sl/a.js", ".hidden.js", "Z.cjs"])?
+        let spec = ContextSpec { directory: "./app" }
+        let all = build_context_module("$app/", spec, "ios")?
+        assert context_keys(all) == ".hidden.js ./Z.cjs ./b.android.tsx ./b.ios.tsx ./data.json ./index.js ./tab/a.ts ./tab/deep/z.mjs"
+        assert all.observed_dirs == [app.clone(), "$app/tab", "$app/tab/deep"]
+        assert all.entries[6].abs_path == "$app/tab/a.ts" && !all.entries[6].is_asset && !all.entries[6].is_async
+        assert all.virtual_path.starts_with("\0bloodpack:context:$app?") && all.virtual_path.len() == app.len() + 36
+
+        let flat = build_context_module(app, ContextSpec { recursive: false, pattern: r"^\.\/[a-z][a-z.]*\.(js|tsx)$", ..spec.clone() }, "ios")?
+        assert context_keys(flat) == "./b.android.tsx ./b.ios.tsx ./index.js"
+        assert flat.observed_dirs == [app.clone()]
+        assert flat.virtual_path != all.virtual_path
+        assert context_keys(build_context_module(app, ContextSpec { pattern: "INDEX", flags: "i", ..spec.clone() }, "ios")?) == "./index.js"
+
+        for missing in ["$root/none", "$app/index.js"] {
+            let none = build_context_module(missing, spec, "ios")?
+            assert none.entries.is_empty() && none.observed_dirs == [missing.clone()]
+            assert none.code.contains("No modules in context")
+        }
+        for mode in ["lazy", "lazy-once"] {
+            assert build_context_module(app, ContextSpec { mode: mode.clone(), ..spec.clone() }, "ios")?.entries[0].is_async
+        }
+        for bad in [ContextSpec { mode: "weak", ..spec.clone() }, ContextSpec { pattern: "(", ..spec.clone() }] {
+            let refused = try { build_context_module(app, bad, "ios")?.code } catch { BundleError { .. } => "refused" }
+            assert refused == "refused"
+        }
+    }
+}
+
+test "the densities and platforms of an image are one entry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bp-images")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        put_all(root, ["icon.png", "icon@2x.png", "icon@3x.ios.png", "icon1.png", "only@2x.png", "droid.android.png", "both.native.png", "@2x.png", "font.ttf"])?
+        let spec = ContextSpec { directory: "." }
+        let ios = build_context_module(root, spec, "ios")?
+        assert context_keys(ios) == "./@2x.png ./both.png ./font.ttf ./icon.png ./icon1.png ./only.png"
+        assert context_keys(build_context_module(root, spec, "android")?) == "./@2x.png ./both.png ./droid.png ./font.ttf ./icon.png ./icon1.png ./only.png"
+        for entry in ios.entries {
+            assert entry.is_asset
+            if entry.request != "./@2x.png" { assert !resolve_asset(entry.abs_path, root, "ios")?.files.is_empty() }
+        }
+        assert ios.entries[5].abs_path == "$root/only.png"
+        // The files have their own names for the expression.
+        assert context_keys(build_context_module(root, ContextSpec { pattern: "@2x", ..spec.clone() }, "ios")?) == "./@2x.png ./icon.png ./only.png"
+    }
+}
+
+@timeout(ms: 20000)
+test "a context follows links that stay below its directory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bp-links")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        put_all(root, ["lib/a.js", "app/b.js", "app/deep/d.js", "app/__tests__/t.js", "app-two/x.js"])?
+        for link in [
+            ("../lib", "lib"), ("../lib/a.js", "a.js"), ("../app-two", "two"), (".", "self"), ("..", "loop"), ("../..", "deep/loop"),
+            ("deep", "again"), ("gone", "broken.js"), ("me.js", "me.js"), ("b.js", "c.js"), ("__tests__", "tests"), ("__tests__", "tests2"),
+        ] {
+            std.sys.Fs.symlink(link.0, "$root/app/${link.1}")?
+        }
+        std.sys.Fs.symlink("app", "$root/linked")?
+        let m = build_context_module("$root/app", ContextSpec { directory: "./app" }, "ios")?
+        assert context_keys(m) == "./b.js ./c.js ./deep/d.js ./tests/t.js"
+        assert m.entries[1].abs_path == "$root/app/b.js" && m.entries[3].abs_path == "$root/app/__tests__/t.js"
+        assert m.observed_dirs == ["$root/app", "$root/app/deep", "$root/app/tests"]
+        // The directory itself may be a link.
+        let linked = build_context_module("$root/linked", ContextSpec { directory: "./linked" }, "ios")?
+        assert context_keys(linked) == context_keys(m) && linked.entries[0].abs_path == "$root/app/b.js"
+    }
+}
+
+// Without a record of the directories it has read, the walk takes minutes here.
+@timeout(ms: 5000)
+test "many links to one directory do not multiply the walk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bp-many-links")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        put_all(root, ["a.js"])?
+        for i in 0..10 { std.sys.Fs.symlink(".", "$root/self$i")? }
+        let m = build_context_module(root, ContextSpec { directory: "." }, "ios")?
+        assert context_keys(m) == "./a.js" && m.observed_dirs == [root.clone()]
+    }
+}
+
+@timeout(ms: 60000)
+test "Node runs contexts of every mode in a bundle" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("bp-context-live")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let app = dir.join("app")?
+        put_all(app, ["a.js", "it's \"b\".js"])?
+        let modules: Vec<BundleModule> = [
+            module_of(0, "index.js", r#"
+const [sync, eager, lazy, once, empty, ...emptyAsync] = _dependencyMap.map(id => _$$_REQUIRE(id));
+const keys = ['./a.js', './it\'s "b".js'];
+const missing = ['./no.js', 'toString', '__proto__'];
+const notFound = name => ({code: 'MODULE_NOT_FOUND', message: "Cannot find module '" + name + "'"});
+for (const context of [sync, eager, lazy, once]) {
+  assert.deepEqual(context.keys(), keys);
+  if (context === sync) for (const name of missing) assert.throws(() => context(name), notFound(name));
+  assert.throws(() => context.resolve('./a.js'), /not supported/);
+}
+assert.deepEqual(empty.keys(), []);
+assert.throws(() => empty('./a.js'), {code: 'MODULE_NOT_FOUND', message: 'No modules in context'});
+globalThis.done = (async () => {
+  const early = lazy('./a.js'), other = eager('./a.js');
+  assert.equal(globalThis.ran, undefined);
+  assert.ok(early instanceof Promise && other instanceof Promise);
+  assert.deepEqual(await early, {name: 'a', default: {name: 'a'}});
+  assert.deepEqual(await other, {name: 'a'});
+  assert.equal((await once('./a.js')).default.name, 'a');
+  assert.deepEqual(sync('./a.js'), {name: 'a'});
+  assert.equal(sync(keys[1]).name, 'b');
+  assert.equal(globalThis.ran, 1);
+  for (const context of [eager, lazy, once]) for (const name of missing) {
+    const answer = context(name);
+    assert.ok(answer instanceof Promise);
+    await assert.rejects(answer, notFound(name));
+  }
+  assert.equal(emptyAsync.length, 3);
+  for (const context of emptyAsync) {
+    const answer = context('./a.js');
+    assert.ok(answer instanceof Promise);
+    await assert.rejects(answer, {code: 'MODULE_NOT_FOUND', message: 'No modules in context'});
+  }
+  console.log('ok');
+})();
+"#, [1, 2, 3, 4, 5, 6, 7, 8]),
+            module_of(10, "app/a.js", "globalThis.ran = (globalThis.ran || 0) + 1; exports.name = 'a';", []),
+            module_of(11, "app/b.js", "exports.name = 'b';", []),
+        ]
+        let modes = ["sync", "eager", "lazy", "lazy-once", "sync", "eager", "lazy", "lazy-once"]
+        for i in 0..modes.len() {
+            let from = dir.join(if i >= 4 { "none" } else { "app" })?
+            let context = build_context_module(from, ContextSpec { directory: "./app", mode: modes[i].clone() }, "ios")?
+            let ids: Vec<u64> = []
+            for at in 0..context.entries.len() { ids.push(10 + at) }
+            modules.push(module_of(i + 1, context.virtual_path, context.code, ids))
+        }
+        for dev in [true, false] {
+            let source = CHECK.clone()
+            source.push("globalThis.assert = assert;\n")
+            source.push(assemble_bundle(modules, 0, BundleOptions { dev })?.code)
+            assert run_node(dir.path(), "context.js", source)? == "ok\n"
+        }
+    }
+}

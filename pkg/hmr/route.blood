@@ -18,6 +18,8 @@ pub enum HotWire {
 pub enum Route {
     Status
     MessageWs
+    /// React Native's `HMRClient`, which names its bundles in a `register-entrypoints` message.
+    RnHotWs
     HotWs { entry: str, platform: str, key: str, revision: str, wire: HotWire }
     Bundle { entry: str, platform: str, key: str }
     SourceMap { entry: str, platform: str, key: str, revision: Option<str> }
@@ -83,6 +85,16 @@ priv fn percent_decode(s: str, form: bool) -> Option<str> {
         out.push_byte(c)
     }
     try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Whether the query names `name`, whatever its value is.
+priv fn has_query_key(query: str, name: str) -> bool {
+    for pair in query.split("&") {
+        let cut = try { pair.find("=")? } catch { NotFound {} => pair.len() }
+        let key: view str = pair[0..cut]
+        if percent_decode(key.to_owned(), true) is .Some(k) && k == name { return true }
+    }
+    false
 }
 
 /// The first value of `name` in the query.
@@ -176,6 +188,11 @@ pub fn parse_route(method: str, target: str, host: Option<str>, origin: Option<s
     }
     if path == "/status" { return .Some(.Status) }
     if path == "/message" { return .Some(.MessageWs) }
+    // A broken `entry` or `revision` belongs to a legacy hot client, which `hot_ws` refuses.
+    if path == "/hot" && !has_query_key(query, "entry") && !has_query_key(query, "revision") {
+        if has_query_key(query, "platform") && query_param(query, "platform") is .None { return .None }
+        return .Some(.RnHotWs)
+    }
     if path == "/hot" || path == "/blood-hot" { return hot_ws(query, .Metro) }
     if path == "/rattle-hot" { return hot_ws(query, .Rattle) }
     if path.starts_with("/blood-hot/") || path.starts_with("/rattle-hot/") {

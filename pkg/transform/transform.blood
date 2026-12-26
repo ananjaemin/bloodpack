@@ -6,6 +6,7 @@ pub struct TransformOptions {
     pub filename: str
     pub platform: str = "ios"
     pub dev: bool = true
+    pub fast_refresh: bool = false
     pub jsx: JsxRuntime = .Classic
     pub fold_platform: bool = true
     /// Empty selects standalone CommonJS. A nonempty map must cover every static runtime dependency.
@@ -50,7 +51,8 @@ pub fn transform(source: str, options: TransformOptions) -> TransformOutput fail
         return TransformOutput {code:"module.exports = $s;", is_esm:false,uses_jsx:false,orig_lines:lines,synthetic_deps:[]}
     }
     let jsx = jsx_file(options.filename)
-    let t = lex(s,jsx)
+    let reset = false
+    let t = lex_source(s,jsx,mut reset)
     let uses = false
     for i in 1..t.len()-8 {
         let p = t[i].raw
@@ -59,6 +61,7 @@ pub fn transform(source: str, options: TransformOptions) -> TransformOutput fail
     }
     let js = if uses { render(s,t,1,t.len()-8,0,s.len(),options.jsx,0)? } else { s.clone() }
     let plain = strip(js,lex(js,false),0)?
+    if options.dev && options.fast_refresh { plain = refresh(plain,lex(plain,false),reset) }
     let code = lower(plain,lex(plain,false),options,uses)?
     let deps = Vec.new<str>()
     if uses && options.jsx == .Automatic { deps.push(runtime_name(options)) }

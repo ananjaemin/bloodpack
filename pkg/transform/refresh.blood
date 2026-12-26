@@ -1,0 +1,222 @@
+namespace bp_transform
+
+priv fn upper(c:u8) -> bool { c >= 65 && c <= 90 }
+priv fn hook_name(p:str) -> bool {
+    if !p.starts_with("use") || !upper(byte(p,3)) { return false }
+    for k in 4..p.len() {
+        let c = p.byte(k)
+        if c >= 128 || c == 36 || !word(c) { return false }
+    }
+    true
+}
+priv fn builtin_hook(p:str) -> bool {
+    p == "useState" || p == "useEffect" || p == "useContext" || p == "useReducer" ||
+    p == "useCallback" || p == "useMemo" || p == "useRef" || p == "useImperativeHandle" ||
+    p == "useLayoutEffect" || p == "useDebugValue" || p == "useDeferredValue" ||
+    p == "useTransition" || p == "useId" || p == "useSyncExternalStore" ||
+    p == "useInsertionEffect" || p == "useActionState" || p == "useOptimistic" ||
+    p == "useFormStatus" || p == "use"
+}
+
+// Stop at the enclosing delimiter or a new statement, including semicolon-free modules.
+priv fn arrow_end(t:Vec<Token>,start:u64,limit:u64) -> u64 {
+    let i = start
+    let conditional:u64 = 0
+    while i < limit {
+        let p = t[i].raw
+        if p == ";" || p == "," || t[i].pair > 0 && t[i].pair < i { break }
+        if p == "?" && t[i+1].raw != "." && t[i+1].raw != "?" && t[i-1].raw != "?" { conditional += 1 }
+        if p == ":" {
+            if conditional == 0 { break }
+            conditional -= 1
+        }
+        if i > start && t[i].line > t[i-1].line && (value_end(t,i-1) || t[i-1].raw == "}") &&
+            (word(byte(p,0)) && p != "in" && p != "instanceof" || literal(p)) { break }
+        i = next_token(t,i)
+    }
+    i
+}
+
+priv struct HookInfo { key:str = "", custom:Vec<str> = [] }
+priv fn collect_hooks(t:Vec<Token>,start:u64,end:u64) -> HookInfo {
+    let info = HookInfo {}
+    let i = start
+    while i < end {
+        let p = t[i].raw
+        // Skip nested methods, functions and callbacks, including their parameter defaults.
+        if p == "(" && !control(t[i-1].raw) && t[i-1].raw != "catch" &&
+            (t[next_token(t,i)].raw == "{" || t[next_token(t,i)].raw == "=>") {
+            i = next_token(t,i)
+            if t[i].raw == "{" { i = next_token(t,i) }
+            continue
+        }
+        if p == "=>" {
+            i = if t[i+1].raw == "{" { next_token(t,i+1) } else { arrow_end(t,i+1,end) }
+            continue
+        }
+        if hook_name(p) && t[i+1].raw == "(" && t[next_token(t,i+1)].raw != "{" {
+            let member = t[i-1].raw == "."
+            if member && (i < 3 || !word(byte(t[i-2].raw,0)) || t[i-3].raw == ".") { i += 1; continue }
+            let call = if member { i-2 } else { i }
+            let qualified = if member { "${t[call].raw}.$p" } else { p.clone() }
+            let custom_member = member && t[call].raw != "React"
+            let key = if custom_member { qualified.clone() } else { p.clone() }
+            let names = Vec.new<str>()
+            if call >= 4 && t[call-1].raw == "=" {
+                let a = if t[call-2].pair > 0 { t[call-2].pair } else { call-2 }
+                if a > 0 && variable(t[a-1].raw) { pattern(t,a,mut names) }
+            }
+            if !info.key.is_empty() { info.key.push("\n") }
+            info.key.push("$key{${std.text.join(names,",")}}")
+            if p == "useState" || p == "useReducer" {
+                info.key.push("(")
+                for k in i+2..t[i+1].pair { info.key.push(t[k].raw) }
+                info.key.push(")")
+            }
+            if custom_member || !builtin_hook(p) { info.custom.push(move qualified) }
+        }
+        i += 1
+    }
+    info
+}
+
+@derive(Copy)
+priv struct RefreshTarget { body:u64, end:u64, after:u64 }
+priv fn refresh_target(t:Vec<Token>,start:u64,limit:u64) -> Option<RefreshTarget> {
+    let i = start
+    let after:u64 = 0
+    let stop = limit
+    while i < stop {
+        let j = if t[i].raw == "React" && t[i+1].raw == "." { i+2 } else { i }
+        if (t[j].raw != "memo" && t[j].raw != "forwardRef") || t[j+1].raw != "(" { break }
+        stop = t[j+1].pair
+        if after == 0 { after = stop+1 }
+        i = j+2
+    }
+    if t[i].raw == "async" && t[i+1].raw != "=>" { i += 1 }
+    if t[i].raw == "function" {
+        i += 1
+        if t[i].raw != "(" { i += 1 }
+        if t[i].raw != "(" { return .None }
+        i = next_token(t,i)
+        if t[i].raw != "{" { return .None }
+    } else {
+        let arrow = next_token(t,i)
+        if t[arrow].raw != "=>" {
+            if after == 0 { return .None }
+            return .Some(RefreshTarget {body:i,end:i,after})
+        }
+        i = arrow+1
+    }
+    let end = if t[i].raw == "{" { next_token(t,i) } else { arrow_end(t,i,stop) }
+    if end <= i { return .None }
+    .Some(RefreshTarget {body:i,end,after:if after == 0 { end } else { after }})
+}
+
+priv fn continues_expression(p:str) -> bool {
+    p == "in" || p == "instanceof" || p.starts_with("`") ||
+        !p.is_empty() && !word(byte(p,0)) && !literal(p) && p != "{" && p != "}" &&
+        p != ";" && p != "!" && p != "~" && p != "++" && p != "--"
+}
+
+// All edits are insertions without line terminators. Lowering subsequently resolves
+// imported custom hooks in the signature callback just like normal live references.
+priv fn refresh(s:str,t:Vec<Token>,reset:bool) -> str {
+    let out = ""
+    let head = ""
+    let first:u64 = 1
+    while literal(t[first].raw) && !t[first].raw.starts_with("`") {
+        if t[first+1].raw == ";" { first += 2 }
+        else if t[first+1].line > t[first].line && !continues_expression(t[first+1].raw) { first += 1 }
+        else { break }
+    }
+    let prefix = t[first].start
+    let at = prefix
+    let serial:u64 = 0
+    let limit = t.len()-8
+    let i = first
+    while i < limit {
+        let start = i
+        if t[i].raw == "export" { i += 1 }
+        if t[i].raw == "default" { i += 1 }
+        if t[i].raw == "async" { i += 1 }
+        let decl = t[i].raw == "function"
+        let j = if t[i].raw == "React" && t[i+1].raw == "." { i+2 } else { i }
+        let wrapped = t[start].raw == "export" && t[start+1].raw == "default" &&
+            (t[j].raw == "memo" || t[j].raw == "forwardRef") && t[j+1].raw == "("
+        let name = t[i+1].raw.clone()
+        if wrapped {
+            name = "_c"
+            while imported_name_collision(t,name) { name.push("_") }
+        }
+        let component = wrapped || upper(byte(name,0))
+        let prev = t[start-1].raw
+        // A named function expression does not introduce a module binding.
+        let expression = decl && prev != "" && prev != ";" && prev != "}" &&
+            (t[start-1].line == t[start].line || expression_start(prev))
+        if expression || !(component || hook_name(name)) || !(wrapped || decl || variable(t[i].raw) && t[i+2].raw == "=") ||
+            prev == "." {
+            i = next_token(t,i)
+            continue
+        }
+        let init = if decl || wrapped { i } else { i+3 }
+        let .Some(target) = refresh_target(t,init,limit) else { i += 1; continue }
+        i = target.after
+        if !decl && t[i].raw != ";" && i < limit && (t[i].line == t[i-1].line || continues_expression(t[i].raw)) { continue }
+        if wrapped {
+            out.push(s[at..t[start].start])
+            out.push("var $name; ")
+            out.push(s[t[start].start..t[init].start])
+            out.push("$name = ")
+            at = t[init].start
+        }
+        let b = target.body
+        let block = t[b].raw == "{"
+        let hooks = collect_hooks(t,if block { b+1 } else { b },target.end)
+        let suffix = ""
+        if !hooks.key.is_empty() {
+            let id = ""
+            while true {
+                id = if serial == 0 { "_s" } else { "_s$serial" }
+                serial += 1
+                if !imported_name_collision(t,id) { break }
+            }
+            head.push("var $id = $$RefreshSig$$(); ")
+            let pos = if block { t[b].end } else { t[b].start }
+            if block {
+                // Keep directive prologues such as 'use strict' effective.
+                let j = b+1
+                while literal(t[j].raw) && t[j+1].raw == ";" {
+                    pos = t[j+1].end
+                    j += 2
+                }
+            }
+            out.push(s[at..pos])
+            at = pos
+            if block { out.push(" $id(); ") }
+            else {
+                out.push("{ $id(); return (")
+                at = t[target.end-1].end
+                out.push(s[pos..at])
+                out.push("); }")
+            }
+            suffix.push("$id($name, ${std.json.encode(hooks.key)}")
+            if !hooks.custom.is_empty() {
+                suffix.push(", $reset, function() { return [${std.text.join(hooks.custom,", ")}]; }")
+            } else if reset { suffix.push(", true") }
+            suffix.push("); ")
+        }
+        if component {
+            let label = if wrapped { "%default%" } else { name.clone() }
+            suffix.push("$$RefreshReg$$($name, ${std.json.encode(label)});")
+        }
+        if !suffix.is_empty() {
+            let pos = t[i-1].end
+            out.push(s[at..pos])
+            at = pos
+            out.push("; $suffix")
+        }
+    }
+    out.push(s[at..s.len()])
+    "${s[0..prefix]}$head$out"
+}

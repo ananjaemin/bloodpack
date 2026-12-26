@@ -34,25 +34,47 @@ pub fn error_json(err_type: str, message: str) -> str {
     "{\"type\":\"error\",\"body\":{\"type\":$kind,\"message\":$text,\"errors\":[]}}"
 }
 
-/// A caller's JSON array of modules as Rattlepack's `[id, code]` pairs. An element is such a pair, or
-/// a Metro object that holds one in `module`. `.None` when an element is neither.
-priv fn module_pairs(json: str) -> Option<str> {
+/// Whether `json` is an `[id, code]` pair.
+priv fn is_pair(json: [u8]) -> bool fails { std.json.Bad } {
+    let pair = std.json.Cursor.new(json)
+    if !(pair.kind()? is .Array) { return false }
+    if !(pair.next_elem()? is .Some(id) && id.kind()? is .Number) { return false }
+    if !(pair.next_elem()? is .Some(code) && code.kind()? is .Str) { return false }
+    pair.next_elem()? is .None
+}
+
+/// A caller's JSON array of modules in one form: Rattlepack's `[id, code]` pairs, or with `metro` the
+/// objects of Metro's `HMRClient`. An element is such a pair, or a Metro object that holds one in
+/// `module`. `.None` when an element is neither. With `inverse`, each module is one that the client already
+/// has, and its `__d` call is rewritten as `accepting` does.
+priv fn modules_as(json: str, metro: bool, inverse: Option<str> = .None) -> Option<str> {
     if json.is_empty() { return .Some("[]") }
     try {
         let list = std.json.Cursor.new(json)
         if !(list.kind()? is .Array) { return .None }
         let out: str = "["
         while list.next_elem()? is .Some(item) {
-            let whole: Option<std.json.Cursor> = if item.kind()? is .Object { item.get_field("module")? } else { .Some(item) }
-            let .Some(found) = whole else { return .None }
-            if !(found.kind()? is .Array) { return .None }
-            let raw = found.raw()?
-            let pair = std.json.Cursor.new(raw)
-            if !(pair.next_elem()? is .Some(id) && id.kind()? is .Number) { return .None }
-            if !(pair.next_elem()? is .Some(code) && code.kind()? is .Str) { return .None }
-            if pair.next_elem()? is .Some(_) { return .None }
+            let is_object = item.kind()? is .Object
+            let raw = item.raw()?
+            let pair = raw
+            if is_object {
+                let object = std.json.Cursor.new(raw)
+                let .Some(found) = object.get_field("module")? else { return .None }
+                pair = found.raw()?
+            }
+            if !is_pair(pair)? { return .None }
             if out.len() > 1 { out.push(",") }
-            out.push(std.bytes.to_str(raw)?)
+            let changed: Option<str> = if inverse is .Some(parents) { accepting(pair, parents)? } else { .None }
+            let text: str = if changed is .Some(rewritten) { rewritten.clone() } else { std.bytes.to_str(pair)?.clone() }
+            if !metro {
+                out.push(text)
+            } else if !is_object {
+                out.push("{\"module\":$text,\"sourceMappingURL\":\"\",\"sourceURL\":\"\"}")
+            } else if changed is .Some(_) {
+                out.push(with_module(raw, text)?)
+            } else {
+                out.push(std.bytes.to_str(raw)?)
+            }
         }
         if !std.bytes.trim_ascii(std.bytes.of_str(json)[list.offset()..]).is_empty() { return .None }
         out.push("]")
@@ -63,13 +85,113 @@ priv fn module_pairs(json: str) -> Option<str> {
     }
 }
 
+/// The `[id, code]` pair with the leading `__d(` of its code turned into a call of `__accept`, or
+/// `.None` when the code does not start with one. `HMRClient` evaluates the code as it is, and `__d`
+/// throws for an id that is already defined.
+priv fn accepting(pair: [u8], inverse: str) -> Option<str> fails { std.json.Bad, std.Malformed } {
+    let list = std.json.Cursor.new(pair)
+    let .Some(id) = list.next_elem()? else { return .None }
+    let number = std.bytes.to_str(id.raw()?)?.clone()
+    let .Some(field) = list.next_elem()? else { return .None }
+    let code = field.as_str()?
+    if !code.starts_with("__d(") { return .None }
+    let rest: view str = code[4..]
+    let call: str = "(function(f,id,d){if(typeof globalThis.__accept!==\"function\"||!globalThis.__accept(id,f,d,"
+    call.push(inverse)
+    call.push(")){throw Error(\"Bloodpack HMR: full reload required\");}})(")
+    call.push(rest.to_owned())
+    let text = quoted(call)
+    .Some("[$number,$text]")
+}
+
+/// The Metro module object `raw` with `pair` as its `module`.
+priv fn with_module(raw: [u8], pair: str) -> str fails { std.json.Bad, std.Malformed } {
+    let object = std.json.Cursor.new(raw)
+    let out: str = "{"
+    while object.next_field()? is .Some(field) {
+        if out.len() > 1 { out.push(",") }
+        let key = std.bytes.to_str(field.key_raw)?
+        out.push("\"")
+        out.push(key)
+        out.push("\":")
+        if key == "module" { out.push(pair) } else { out.push(std.bytes.to_str(field.value.raw()?)?) }
+    }
+    out.push("}")
+    out
+}
+
+/// `inverse_json` when it is one JSON object. It goes into code, so anything else becomes `{}`, with
+/// which a module that does not accept itself asks for a full reload.
+priv fn inverse_or_empty(inverse_json: str) -> str {
+    try {
+        let whole = std.json.Cursor.new(inverse_json)
+        if !(whole.kind()? is .Object) { return "{}" }
+        whole.skip_value()?
+        let end = whole.offset()
+        if !std.bytes.trim_ascii(std.bytes.of_str(inverse_json)[end..]).is_empty() { return "{}" }
+        inverse_json.clone()
+    } catch {
+        std.json.Bad { .. } => "{}",
+    }
+}
+
+/// The modified modules of an update for `HMRClient`, which replace modules through `__accept`.
+priv fn rn_modified_json(json: str, inverse_json: str) -> Option<str> {
+    modules_as(json, true, .Some(inverse_or_empty(inverse_json)))
+}
+
+pub fn bundle_registered_json() -> str { "{\"type\":\"bundle-registered\"}" }
+
+/// The modules of an update as React Native's `HMRClient` reads them. `[id, code]` pairs are wrapped;
+/// objects that hold a pair in `module` stay as they are. `.None` for anything else.
+pub fn metro_modules_json(json: str) -> Option<str> { modules_as(json, true) }
+
+/// What React Native's `HMRClient` says.
+priv enum RnMessage {
+    Register { urls: Vec<str> }
+    /// `log` and `log-opt-in`, which need no answer.
+    Log
+}
+
+/// The most entry points that one message may name.
+priv const MAX_ENTRY_POINTS: u64 = 16
+
+/// `.None` when `payload` is not one of the client's messages.
+priv fn rn_message(payload: [u8]) -> Option<RnMessage> {
+    try {
+        let whole = std.json.Cursor.new(payload)
+        whole.skip_value()?
+        let end = whole.offset()
+        if !std.bytes.trim_ascii(payload[end..]).is_empty() { return .None }
+        let top = std.json.Cursor.new(payload)
+        if !(top.kind()? is .Object) { return .None }
+        let .Some(field) = top.get_field("type")? else { return .None }
+        if !(field.kind()? is .Str) { return .None }
+        let kind = field.as_str()?
+        if kind == "log" || kind == "log-opt-in" { return .Some(.Log) }
+        if kind != "register-entrypoints" { return .None }
+        let again = std.json.Cursor.new(payload)
+        let .Some(list) = again.get_field("entryPoints")? else { return .None }
+        if !(list.kind()? is .Array) { return .None }
+        let urls: Vec<str> = []
+        while list.next_elem()? is .Some(item) {
+            if urls.len() == MAX_ENTRY_POINTS || !(item.kind()? is .Str) { return .None }
+            let url = item.as_str()?
+            urls.push(url.clone())
+        }
+        .Some(.Register { urls })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
 /// The update that a `/rattle-hot` client applies, or `.None` when the modules have no such form and
 /// the client must reload. `inverse_json` maps each modified module to its parents; an empty string
 /// stands for `{}`, with which the client reloads unless nothing was modified.
 pub fn rattle_update_json(entry: str, platform: str, base_revision: str, revision: str,
                           added_json: str, modified_json: str, inverse_json: str) -> Option<str> {
-    let added = module_pairs(added_json)?
-    let modules = module_pairs(modified_json)?
+    let added = modules_as(added_json, false)?
+    let modules = modules_as(modified_json, false)?
     let name = quoted(entry)
     let os = quoted(platform)
     let base = quoted(base_revision)

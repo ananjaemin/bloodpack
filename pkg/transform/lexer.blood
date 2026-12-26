@@ -1,7 +1,7 @@
 namespace bp_transform
 
 priv struct Token { raw: str, start: u64, end: u64, line: u64, column: u64, pair: u64, parent: u64, interpolation: bool = false }
-priv struct Lexer { tokens: Vec<Token>, pos: u64, line: u64, col: u64, jsx: bool, parent: u64, depth: u64, work:u64 }
+priv struct Lexer { tokens: Vec<Token>, pos: u64, line: u64, col: u64, jsx: bool, parent: u64, depth: u64, work:u64, reset:bool = false }
 
 priv fn byte(s: str, i: u64) -> u8 {
     if i < s.len() { s.byte(i) } else { 0 }
@@ -226,6 +226,7 @@ priv fn scan(mut l: Lexer,s: str,nested: bool) {
         if c == 47 && (d == 47 || d == 42) {
             let end = comment_end(s,i)
             if end > s.len() { emit(mut l,s,s.len(),""); return }
+            if s[i..end].contains("@refresh reset") { l.reset = true }
             advance(mut l,s,end)
             continue
         }
@@ -270,11 +271,16 @@ priv fn scan(mut l: Lexer,s: str,nested: bool) {
     if nested { emit(mut l,s,s.len(),"") }
 }
 priv fn lex(s: str,jsx: bool) -> Vec<Token> {
+    let reset = false
+    lex_source(s,jsx,mut reset)
+}
+priv fn lex_source(s:str,jsx:bool,mut reset:bool) -> Vec<Token> {
     let l = Lexer {tokens: [],pos:0,line:1,col:0,jsx,parent:0,depth:0,work:s.len()*8}
     emit(mut l,s,0,"")
     if byte(s,0) == 239 && byte(s,1) == 187 && byte(s,2) == 191 { advance(mut l,s,3) }
     scan(mut l,s,false)
     for _ in 0..8 { emit(mut l,s,s.len(),"") }
+    reset = l.reset
     l.tokens
 }
 priv fn control(p: str) -> bool {

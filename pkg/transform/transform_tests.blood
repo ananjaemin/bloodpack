@@ -220,3 +220,107 @@ test "Metro folds static require and resolves weak module IDs" {
     let standalone = "require('./' + 'x'); require.resolveWeak('./x');"
     assert js(standalone) == standalone
 }
+
+priv fn refreshed(source:str) -> TransformOutput {
+    run_case(source,TransformOptions {filename:"App.tsx",fast_refresh:true})
+}
+test "context map keys, missing dependencies and standalone calls" {
+    let input = r#"require.context('./pages', true, /\.tsx$/, 'sync')"#
+    let key = context_request_key("./pages",true,"\\.tsx$","","sync")
+    assert key == r#"__bp_context:"./pages"|true|"\\.tsx$"|""|"sync""#
+    assert js(input) == input
+    let r = transform(input,TransformOptions {filename:"x.js",dep_map:[(key.clone(),4)]})?
+    assert r.code == "_$$$$_REQUIRE(_dependencyMap[4])"
+    try {
+        let _ = transform(input,TransformOptions {filename:"x.js",dep_map:[("other",0)]})?
+        assert false
+    } catch {
+        TransformError { message,line,column } => {
+            assert message == "Missing dependency $key" && line == 1 && column == 16
+        }
+    }
+}
+test "context defaults flags and shadowing" {
+    let a = context_request_key(".",true,".*","","sync")
+    let b = context_request_key(".",false,"abc","i","lazy-once")
+    let r = transform("require.context('.'); require.context('.',false,/abc/i,'lazy-once'); function f(require){return require.context('x')} obj.require.context('x'); new require.context('x')",TransformOptions {filename:"x.js",dep_map:[(a,0),(b,1)]})?
+    assert r.code.contains("_dependencyMap[0]") && r.code.contains("_dependencyMap[1]")
+    assert r.code.contains("return require.context('x')") && r.code.contains("obj.require.context('x')") && r.code.contains("new require.context('x')")
+}
+test "register only component definitions" {
+    let r = refreshed("export default function Screen(){} const MAX = 10; const Config = {}; let Button = () => 1; const Item = function(){}; export const Card = React.memo(React.forwardRef((p,r)=>null)); const A = memo(Button); const B = forwardRef(Button);")
+    for name in ["Screen","Button","Item","Card","A","B"] {
+        assert r.code.contains("$$RefreshReg$$($name, ${std.json.encode(name)});")
+    }
+    assert !r.code.contains("Reg$$(MAX") && !r.code.contains("Reg$$(Config") && r.is_esm
+}
+test "direct hooks, custom hooks and reset" {
+    let r = refreshed("// @refresh reset\nfunction useCounter(){return React.useState(0)}\nexport function App(){const [n,setN] = useState(1); useEffect(()=>useIgnored()); function nested(){useNested()} useCounter();return <Text>{n}</Text>}")
+    assert r.code.contains("_s(useCounter, \"useState{}(0)\", true);")
+    assert r.code.contains("useState{n,setN}(1)\\nuseEffect{}\\nuseCounter{}")
+    assert r.code.contains("true, function() { return [useCounter]; }")
+    assert !r.code.contains("useIgnored{") && !r.code.contains("useNested{") && !r.code.contains("Reg$$(useCounter")
+    assert r.code.contains("React.createElement(Text") && r.code.contains("Reg$$(App")
+}
+test "refresh concise arrows and line origins" {
+    let r = refreshed("const _s = 0;\nexport const Counter = () => useState(0)[0]\nconst Card = React.memo(() =>\n  useCounter())\n")
+    assert r.code.contains("var _s1 = $$RefreshSig$$();") && r.code.contains("{ _s1(); return (useState(0)[0]); }")
+    assert r.code.contains("_s2(Card, \"useCounter{}\", false, function() { return [useCounter]; })")
+    assert r.orig_lines.len() == 5 && line_count(r.code) == 5
+    for i in 0..5 { assert r.orig_lines[i] == i.to_i64() }
+}
+test "refresh opt-in and comment pragmas" {
+    let s = "function App(){useId()}"
+    assert js(s) == s && run_case(s,TransformOptions {filename:"x.js",dev:false,fast_refresh:true}).code == s
+    assert refreshed("/* @refresh reset */ $s").code.contains("useId{}\", true")
+    assert refreshed("const x = '// @refresh reset'; $s").code.contains("useId{}\");")
+}
+test "refresh imported hooks in wrapped functions retain live references" {
+    let r = refreshed("import {useCounter} from 'hooks'; export const Card = React.memo(React.forwardRef((p,r)=>useCounter()));")
+    let parts = r.code.split("return [_imp")
+    assert parts.len() == 2
+    let id = parts[1].split(".useCounter];")
+    assert id.len() == 2 && r.code.contains("(0,_imp${id[0]}.useCounter)()")
+    assert r.code.contains("Reg$$(Card") && r.code.contains("exports, 'Card'")
+}
+test "refresh excludes nested expressions and preserves directives" {
+    let r = refreshed("const factory = () => function Hidden(){useRef()}; function App(){'use strict'; const cb = ok ? () => useIgnored() : useCounter(); return cb}")
+    assert !r.code.contains("Reg$$(Hidden") && !r.code.contains("useIgnored{")
+    assert r.code.contains("'use strict'; _s();") && r.code.contains("return [useCounter];")
+}
+test "refresh initializes every signature before hoisted calls" {
+    let r = refreshed("#!/usr/bin/env node\n'use strict'; console.log(App());\nfunction App(){useState(0);return 'ok'}\nfunction Other(){useId()}")
+    assert r.code.contains("'use strict'; var _s = $$RefreshSig$$(); var _s1 = $$RefreshSig$$(); console.log(App())")
+    for i in 0..4 { assert r.orig_lines[i] == i.to_i64() }
+    let s = refreshed("export const x = Screen(); export default function Screen(){useState(0);return 'ok'}").code
+    assert s.contains("var _s = $$RefreshSig$$();") && s.contains("Screen(){ _s();")
+}
+test "context accepts grouped arguments and trailing commas" {
+    let o = TransformOptions {filename:"x.js",dep_map:[(context_request_key("./p",true,"a","","sync"),0),(context_request_key("./p",true,"a","i","sync"),1)]}
+    for args in ["('./p'), (true), (/a/)","'./p', true, new RegExp('a',),"] {
+        assert run_case("require.context($args)",o).code == "_$$$$_REQUIRE(_dependencyMap[0])"
+    }
+    assert run_case("require.context(('./p'), ((true)), (new RegExp('a', 'i',)), ('sync'),)",o).code == "_$$$$_REQUIRE(_dependencyMap[1])"
+}
+test "refresh includes member hooks in keys and getters" {
+    let s = refreshed("function App(){store.useStore(); H.useX()}").code
+    assert s.contains("store.useStore{}\\nH.useX{}") && s.contains("return [store.useStore, H.useX];")
+}
+test "refresh registers default wrappers without binding collisions" {
+    for wrapper in ["memo","React.forwardRef"] {
+        let s = refreshed("const _c = 1; export default $wrapper(() => {useState(0); return <div/>;})").code
+        assert s.contains("exports.default = _c_ = $wrapper(") && s.contains("_s(_c_,") && s.contains("$$RefreshReg$$(_c_, \"%default%\")")
+    }
+}
+test "refresh leaves continued wrapper expressions intact" {
+    for tail in [".valueOf()","?.x","()","[0]","+ x","? a : b","instanceof X"] {
+        let s = "const Foo = memo(function Foo(){})\n  $tail"
+        assert refreshed(s).code == s
+    }
+}
+test "regex literals end expressions before type assertions" {
+    for op in ["as","satisfies"] {
+        let s = js("const r = /a/ $op RegExp;")
+        assert s.contains("/a/") && !s.contains("RegExp")
+    }
+}

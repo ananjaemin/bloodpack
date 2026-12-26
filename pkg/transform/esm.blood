@@ -189,13 +189,14 @@ priv fn lower(s:str,t:Vec<Token>,o:TransformOptions,uses:bool) -> ResultCode fai
             replacement = "Promise.resolve().then(function(){return $call;})"
             j = i+4
         } else if !o.dep_map.is_empty() && p == "require" && prev != "." && prev != "#" && prev != "new" &&
-                  (n == "(" || n == "." && t[i+2].raw == "resolveWeak" && t[i+3].raw == "(") &&
+                  (n == "(" || n == "." && (t[i+2].raw == "resolveWeak" || t[i+2].raw == "context") && t[i+3].raw == "(") &&
                   !hidden(bindings,i,p) && imported(refs,p).is_empty() {
-            let weak = n == "."
-            let open = if weak { i+3 } else { i+1 }
+            let weak = n == "." && t[i+2].raw == "resolveWeak"
+            let open = if n == "." { i+3 } else { i+1 }
             let close = t[open].pair
             let end = if close > open && t[close-1].raw == "," { close-1 } else { close }
-            if fold_request(t,open+1,end) is .Some(request) {
+            let key = if n == "." && !weak { context_request(t,open+1,end) } else { fold_request(t,open+1,end) }
+            if key is .Some(request) {
                 let id = dependency_id(o,request,t[open+1])?
                 replacement = if weak { id.clone() } else { "_$$$$_REQUIRE($id)" }
                 j = close+1

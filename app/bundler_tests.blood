@@ -156,9 +156,183 @@ test "a transform from the disk gives the same bundle, and a damaged one is made
     }
 }
 
+/// Runs `source` with Node and answers what it printed. A script that throws fails the test with its
+/// error.
+priv fn run_node(root: str, source: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let file = "$root/run.js"
+    std.sys.write_text(file, source)?
+    let cmd = std.sys.command("node")
+    std.sys.arg(mut cmd, file)
+    std.sys.timeout(mut cmd, 30_000_000_000)
+    let ran = std.sys.Process.run_status(cmd)?
+    if ran.status != std.sys.Exit.Code(0) { fail std.sys.io(.Invalid, ran.stderr) }
+    ran.stdout
+}
+
+/// The context modules, in the order of the calls.
+priv fn contexts_of(modules: Vec<bp_bundle.BundleModule>) -> Vec<bp_bundle.BundleModule> {
+    let out: Vec<bp_bundle.BundleModule> = []
+    for m in modules { if m.rel_path.starts_with(SHOWN_CONTEXT) { out.push(m.clone()) } }
+    out
+}
+
+@timeout(ms: 90000)
+test "require.context runs in a bundle, and follows files that come and go" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put(root, "src/index.ts", r#"globalThis.pages = require.context('./pages', true, /\.tsx$/, 'sync');
+globalThis.later = require.context('./pages', true, /\.tsx$/, 'lazy');
+globalThis.images = require.context('../images', false, /\.png$/);
+globalThis.runs = ((globalThis as any).runs || 0) + 1;
+if (module.hot) module.hot.accept();
+"#)?
+        put(root, "src/pages/home.tsx", "export const name: string = 'home';\n")?
+        put(root, "src/pages/deep/about.tsx", "export const name: string = 'about';\n")?
+        put(root, "src/pages/skip.js", "throw new Error('not in the context');\n")?
+        write_output("$root/images/only@2x.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x0a\x00\x00\x00\x06")?
+        let opts = options(root, "src/index.ts")
+        let state = BuildState.new()
+        let first = rebuild_bundle(opts, mut state)?
+        let contexts = contexts_of(first.modules)
+        assert contexts.len() == 3 && first.module_count == 8
+        assert contexts[0].rel_path.starts_with("bloodpack:context:src/pages?")
+        // The slots are in the order of the keys.
+        let about = module_named(first.modules, "src/pages/deep/about.tsx").id
+        let home = module_named(first.modules, "src/pages/home.tsx").id
+        assert contexts[0].dep_ids == [about, home] && contexts[1].dep_ids == [about, home]
+        assert contexts[2].dep_ids == [module_named(first.modules, "images/only.png").id]
+        assert first.assets.len() == 1 && first.assets[0].files == ["$root/images/only@2x.png"]
+        assert !first.code.contains(root) && !first.source_map.contains(root)
+
+        let line: u64 = 0
+        let lines = first.code.split("\n")
+        for i in 0..lines.len() { if line == 0 && lines[i] == "module.exports = context;" { line = i + 1 } }
+        let body = "{\"stack\":[{\"file\":\"/x\",\"lineNumber\":$line,\"column\":0}]}"
+        assert (bp_sourcemap.symbolicate_json(body, first.source_map) ?? "").contains("\"file\":\"bloodpack:context:")
+
+        let check = r#"
+const assert = require('node:assert/strict');
+(async () => {
+  const keys = ['./deep/about.tsx', './home.tsx'];
+  assert.deepEqual(pages.keys(), keys);
+  assert.deepEqual(later.keys(), keys);
+  assert.equal(pages('./home.tsx').name, 'home');
+  assert.throws(() => pages('./skip.js'), {code: 'MODULE_NOT_FOUND'});
+  const about = later('./deep/about.tsx');
+  assert.ok(about instanceof Promise);
+  assert.equal((await about).name, 'about');
+  const gone = later('./gone.tsx');
+  assert.ok(gone instanceof Promise);
+  await assert.rejects(gone, {code: 'MODULE_NOT_FOUND'});
+  assert.deepEqual(images.keys(), ['./only.png']);
+  const {hash, ...image} = images('./only.png');
+  assert.equal(hash.length, 64);
+  assert.deepEqual(image, {__packager_asset: true, httpServerLocation: '/assets/images', width: 5, height: 3, scales: [2], name: 'only', type: 'png'});
+  console.log('ok');
+})();
+"#
+        assert run_node(root, "${first.code}$check")? == "ok\n"
+        let prod = build_bundle(BuildOptions { dev: false, ..opts.clone() })?
+        assert run_node(root, "${prod.code}$check")? == "ok\n"
+
+        // Nothing changed in the file that has the calls.
+        put(root, "src/pages/new.tsx", "export const name = 'new';\n")?
+        let second = rebuild_bundle(opts, mut state)?
+        let diff = diff_modules(index_modules(first.modules), second.modules)
+        assert diff.added.len() == 1 && diff.added[0].rel_path == "src/pages/new.tsx" && diff.deleted.is_empty()
+        assert diff.modified.len() == 2 && diff.modified[0].id == contexts[0].id && diff.modified[1].id == contexts[1].id
+        assert diff.modified[0].dep_ids == [about, home, diff.added[0].id]
+        let fresh = r#"
+const assert = require('node:assert/strict');
+assert.deepEqual(pages.keys(), ['./deep/about.tsx', './home.tsx', './new.tsx']);
+assert.equal(pages('./new.tsx').name, 'new');
+later('./new.tsx').then(page => { assert.equal(page.name, 'new'); console.log('ok ' + runs); });
+"#
+        assert run_node(root, "${second.code}$fresh")? == "ok 1\n"
+        // The same edit in an app that runs the first bundle.
+        let added = bp_bundle.format_rattle_hot_modules(diff.added, true)?
+        let modified = bp_bundle.format_rattle_hot_modules(diff.modified, true)?
+        let update = "\nfor (const [, code] of $added) (0, eval)(code);\nconst swap = (factory, id, deps) => { if (!__accept(id, factory, deps, ${second.inverse_json})) throw Error('reload'); };\nfor (const [, code] of $modified) new Function('__d', code)(swap);\n"
+        assert run_node(root, "${first.code}$update$fresh")? == "ok 3\n"
+
+        std.sys.Fs.remove("$root/src/pages/new.tsx")?
+        let third = rebuild_bundle(opts, mut state)?
+        assert diff_modules(index_modules(first.modules), third.modules).is_empty()
+    }
+}
+
+test "a context with a bad expression names its line" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        put(root, "index.js", "1;\nrequire.context('./a', true, new RegExp('('));\n")?
+        let message = message_of(try build_bundle(options(root, "index.js")))
+        assert message.starts_with("index.js:2: /(/: ")
+    }
+}
+
+@timeout(ms: 60000)
+test "Fast Refresh registers the components of the app and not those of packages" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bp-app-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = std.sys.Fs.resolve(dir.path())?
+        // The package has the same text as the app, so only the path tells them apart.
+        let component = "import React, { useState } from 'react';\nexport default function App() {\n  const [n] = useState(7);\n  return <a n={n}/>;\n}\n"
+        put(root, "App.js", component)?
+        put(root, "node_modules/ui/index.js", component)?
+        put(root, "node_modules/react/index.js", "exports.createElement = (type, props) => ({type, props}); exports.useState = value => [value];")?
+        put(root, "index.js", "globalThis.elements = [require('./App').default(), require('ui').default()];")?
+        let off = options(root, "index.js")
+        let on = BuildOptions { fast_refresh: true, ..off.clone() }
+        let plain = build_bundle(off)?
+        let refreshed = build_bundle(on)?
+        let app = module_named(refreshed.modules, "App.js")
+        assert app.code.contains("$$RefreshReg$$(App, \"App\")") && app.code.contains("$$RefreshSig$$()")
+        for m in plain.modules { assert !m.code.contains("$$Refresh") }
+        let ui = "node_modules/ui/index.js"
+        assert module_named(refreshed.modules, ui).code == module_named(plain.modules, ui).code
+        assert build_bundle(BuildOptions { dev: false, ..on.clone() })?.code == build_bundle(BuildOptions { dev: false, ..off.clone() })?.code
+
+        // One cache for both. The second round reads what the first one wrote.
+        for _ in 0..2 {
+            assert build_bundle(BuildOptions { cache_dir: .Some("$root/cache"), ..off.clone() })?.code == plain.code
+            assert build_bundle(BuildOptions { cache_dir: .Some("$root/cache"), ..on.clone() })?.code == refreshed.code
+        }
+        // Four files, and `App.js` and `index.js` again. The text of the package is that of the plain `App.js`.
+        assert std.sys.Fs.list("$root/cache")?.len() == 5
+
+        let mock = r#"
+const registered = [], signed = [];
+globalThis.__ReactRefresh = {
+  register(type, name) { registered.push(name); },
+  createSignatureFunctionForTransform() { return (type, key) => { if (type) signed.push(key); return type; }; },
+  isLikelyComponentType: type => typeof type === 'function' && /^[A-Z]/.test(type.name),
+  performReactRefresh() {},
+};
+"#
+        let check = r#"
+const assert = require('node:assert/strict');
+assert.deepEqual(elements, [{type: 'a', props: {n: 7}}, {type: 'a', props: {n: 7}}]);
+if (globalThis.__ReactRefresh) {
+  assert.deepEqual(registered.filter(name => name.includes('/')), ['rp:1/App']);
+  assert.deepEqual(signed, ['useState{n}(7)']);
+}
+console.log('ok');
+"#
+        assert run_node(root, "$mock${refreshed.code}$check")? == "ok\n"
+        // An app without the runtime of Fast Refresh runs too.
+        assert run_node(root, "${refreshed.code}$check")? == "ok\n"
+    }
+}
+
 test "the arguments of bundle" {
     let a = parse_bundle_args(["bundle", "i.js", "--prod", "--jsx", "automatic", "--platform", "android", "--out", "o"])?
-    assert a.entry == "i.js" && !a.dev && a.jsx == .Automatic && a.platform == "android" && a.out == .Some("o")
+    assert a.entry == "i.js" && !a.dev && a.jsx == .Automatic && a.platform == "android" && a.out == .Some("o") && !a.fast_refresh
+    assert parse_bundle_args(["bundle", "--fast-refresh", "i.js"])?.fast_refresh
     let wrong: Vec<Vec<str>> = [["bundle"], ["bundle", "a", "b"], ["bundle", "a", "--out"], ["bundle", "a", "--nope", "1"],
         ["bundle", "a", "--platform", "web"], ["bundle", "a", "--jsx", "x"], ["bundle", "a", "--hermes"], ["bundle", "a", "--hermesc", "p"]]
     for args in wrong { assert (try parse_bundle_args(args)).is_err() }

@@ -1,0 +1,852 @@
+/// `require.context`: a regular expression picks files below a directory, and a module that is not on
+/// disk loads them. Port of Rattlepack's `standalone/context.cjs`.
+namespace bp_bundle
+
+// ---------------------------------------------------------------------------------------------
+// Regular expressions
+
+/// How deep groups may nest, because the parser and the compiler call themselves for each.
+priv const MAX_GROUP_DEPTH: u64 = 100
+
+/// How many states one expression may have. `a{1000}` has a thousand.
+priv const MAX_STATES: u64 = 20000
+
+/// Above every count that the state limit lets through.
+priv const MAX_COUNT: u64 = 1000000
+
+priv const LAST_SCALAR: u32 = 0x10FFFF
+
+/// Characters from `lo` to `hi`, with both.
+@derive(Copy, Eq)
+priv struct Span { lo: u32, hi: u32 }
+
+priv struct CharSet {
+    spans: Vec<Span>
+    negated: bool
+}
+
+@derive(Copy, Eq)
+priv enum Place { Start, End, WordEdge, NotWordEdge }
+
+/// The syntax tree. A number is the index of another node, or of a set.
+priv enum Node {
+    Empty
+    Chars { set: u64 }
+    At { place: Place }
+    Seq { items: Vec<u64> }
+    Either { items: Vec<u64> }
+    Repeat { body: u64, min: u64, max: Option<u64> }
+    Look { body: u64, negated: bool }
+}
+
+/// A state of the automaton. `Look` goes on when the block of its lookahead matches from here, or
+/// does not when `negated`.
+@derive(Copy)
+priv enum State {
+    Accept
+    Chars { set: u64, next: u64 }
+    Split { a: u64, b: u64 }
+    At { place: Place, next: u64 }
+    Look { block: u64, negated: bool, next: u64 }
+}
+
+/// The states of the whole expression, or of one lookahead: `first` up to but not with `end`.
+@derive(Copy)
+priv struct Block { first: u64, end: u64, entry: u64 }
+
+/// A compiled expression of JavaScript that only tells whether a text matches.
+///
+/// No state says which way a repeat prefers, since greed does not change whether there is a match.
+/// Backreferences and lookbehind are refused, which leaves a regular language: `is_match` takes time
+/// in proportion to states times characters for every pattern.
+pub struct JsRegex {
+    priv states: Vec<State>
+    /// The states that lead to each state without a character.
+    priv sources: Vec<Vec<u64>>
+    /// The whole expression comes first, and a lookahead after the block that holds it.
+    priv blocks: Vec<Block>
+    priv sets: Vec<CharSet>
+    priv ignore_case: bool
+    priv multiline: bool
+    priv unicode: bool
+}
+
+priv struct Parser {
+    input: Vec<u32>
+    at: u64
+    nodes: Vec<Node>
+    sets: Vec<CharSet>
+    names: Vec<Vec<u32>>
+    ignore_case: bool
+    dot_all: bool
+    unicode: bool
+}
+
+/// What one escape or one member of a class stands for.
+priv enum Atom {
+    One { c: u32 }
+    Many { spans: Vec<Span> }
+}
+
+priv fn is_digit_char(c: u32) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_letter_char(c: u32) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+
+priv fn is_word_char(c: u32) -> bool { is_digit_char(c) || is_letter_char(c) || c == '_' }
+
+priv fn is_line_end(c: u32) -> bool { c == 10 || c == 13 || c == 0x2028 || c == 0x2029 }
+
+priv fn hex_value(c: u32) -> Option<u32> {
+    if is_digit_char(c) { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+priv fn digit_spans() -> Vec<Span> { [Span { lo: '0', hi: '9' }] }
+
+priv fn word_spans() -> Vec<Span> {
+    [Span { lo: '0', hi: '9' }, Span { lo: 'A', hi: 'Z' }, Span { lo: '_', hi: '_' }, Span { lo: 'a', hi: 'z' }]
+}
+
+priv fn space_spans() -> Vec<Span> {
+    let out: Vec<Span> = [Span { lo: 9, hi: 13 }]
+    for c in [32u32, 0xA0, 0x1680] { out.push(Span { lo: c, hi: c }) }
+    out.push(Span { lo: 0x2000, hi: 0x200A })
+    out.push(Span { lo: 0x2028, hi: 0x2029 })
+    for c in [0x202Fu32, 0x205F, 0x3000, 0xFEFF] { out.push(Span { lo: c, hi: c }) }
+    out
+}
+
+/// What is not in `spans`, which ascend.
+priv fn all_but(spans: [Span]) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let from: u32 = 0
+    for span in spans {
+        if span.lo > from { out.push(Span { lo: from, hi: span.lo - 1 }) }
+        from = span.hi + 1
+    }
+    out.push(Span { lo: from, hi: LAST_SCALAR })
+    out
+}
+
+/// The only character of `text`.
+priv fn single(text: str) -> Option<u32> {
+    if text.is_empty() { return .None }
+    let first = std.text.decode_char(text, 0)
+    if first.len == text.len() { .Some(first.c) } else { .None }
+}
+
+/// `changed` in place of `c`. JavaScript does not let case lead from other characters into ASCII.
+priv fn same_letter(c: u32, changed: str) -> u32 {
+    let to = single(changed) ?? c
+    if (c < 128) == (to < 128) { to } else { c }
+}
+
+priv fn is_surrogate(c: u32) -> bool { c >= 0xD800 && c <= 0xDFFF }
+
+priv fn upper_of(c: u32) -> u32 {
+    if c < 128 { return if c >= 'a' && c <= 'z' { c - 32 } else { c } }
+    if is_surrogate(c) { c } else { same_letter(c, std.text.upper(std.text.from_scalar(c))) }
+}
+
+priv fn lower_of(c: u32) -> u32 {
+    if c < 128 { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+    if is_surrogate(c) { c } else { same_letter(c, std.text.lower(std.text.from_scalar(c))) }
+}
+
+/// The characters that JavaScript compares: UTF-16 units, or whole characters with the `u` flag.
+priv fn units_of(text: str, unicode: bool) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(text.len())
+    for char in text.chars() {
+        let c: u32 = char
+        if unicode || c < 0x10000 {
+            out.push(c)
+        } else {
+            out.push(0xD800 + ((c - 0x10000) >> 10))
+            out.push(0xDC00 + ((c - 0x10000) & 0x3FF))
+        }
+    }
+    out
+}
+
+priv fn Parser.peek(p: Parser, ahead: u64) -> Option<u32> {
+    if p.at + ahead < p.input.len() { .Some(p.input[p.at + ahead]) } else { .None }
+}
+
+/// Steps over `c` when it is next.
+priv fn Parser.take(mut p: Parser, c: u8) -> bool {
+    if p.peek(0) != .Some(c.to_u32()) { return false }
+    p.at += 1
+    true
+}
+
+priv fn Parser.add(mut p: Parser, move node: Node) -> u64 {
+    p.nodes.push(node)
+    p.nodes.len() - 1
+}
+
+priv fn Parser.chars(mut p: Parser, move spans: Vec<Span>, negated: bool) -> u64 {
+    if p.ignore_case {
+        // `is_match` looks up a character and its two cases. This finds the others, as `ς` for `σ`.
+        for i in 0..spans.len() {
+            let span = spans[i]
+            if span.lo != span.hi { continue }
+            let c = upper_of(span.lo)
+            spans.push(Span { lo: c, hi: c })
+        }
+    }
+    p.sets.push(CharSet { spans, negated })
+    let set = p.sets.len() - 1
+    p.add(.Chars { set })
+}
+
+priv fn Parser.one(mut p: Parser, c: u32) -> u64 { p.chars([Span { lo: c, hi: c }], false) }
+
+priv fn bad(message: str) -> BundleError { BundleError { message: message.clone() } }
+
+/// `a|b`, up to a `)` or the end.
+priv fn Parser.either(mut p: Parser, depth: u64) -> u64 fails { BundleError } {
+    if depth > MAX_GROUP_DEPTH { fail bad("groups nest too deeply") }
+    let items: Vec<u64> = [p.sequence(depth)?]
+    while p.take('|') { items.push(p.sequence(depth)?) }
+    if items.len() == 1 { items[0] } else { p.add(.Either { items }) }
+}
+
+priv fn Parser.sequence(mut p: Parser, depth: u64) -> u64 fails { BundleError } {
+    let items: Vec<u64> = []
+    while p.peek(0) is .Some(c) && c != '|' && c != ')' {
+        let (item, repeats) = p.term(depth)?
+        if p.quantifier()? is .Some(count) {
+            if !repeats { fail bad("nothing to repeat") }
+            let (min, max) = count
+            item = p.add(.Repeat { body: item, min, max })
+        }
+        items.push(item)
+    }
+    if items.is_empty() { p.add(.Empty) } else { p.add(.Seq { items }) }
+}
+
+/// `*`, `+`, `?` or `{m,n}` with the `?` after it. Without the `u` flag, a brace that is not a whole
+/// quantifier stands for itself.
+priv fn Parser.quantifier(mut p: Parser) -> Option<(u64, Option<u64>)> fails { BundleError } {
+    let start = p.at
+    let min: u64 = 0
+    let max: Option<u64> = .None
+    if p.take('*') {
+        max = .None
+    } else if p.take('+') {
+        min = 1
+    } else if p.take('?') {
+        max = .Some(1)
+    } else if p.take('{') {
+        let .Some(low) = p.count() else {
+            p.at = start
+            return .None
+        }
+        min = low
+        max = .Some(low)
+        if p.take(',') { max = p.count() }
+        if !p.take('}') {
+            p.at = start
+            return .None
+        }
+        if max is .Some(high) && high < min { fail bad("numbers out of order in a quantifier") }
+    } else {
+        return .None
+    }
+    let _ = p.take('?')
+    .Some((min, max))
+}
+
+priv fn Parser.count(mut p: Parser) -> Option<u64> {
+    let start = p.at
+    let value: u64 = 0
+    while p.peek(0) is .Some(c) && is_digit_char(c) {
+        value = std.num.min(value * 10 + (c - '0').to_u64(), MAX_COUNT)
+        p.at += 1
+    }
+    if p.at == start { .None } else { .Some(value) }
+}
+
+/// One atom or assertion, and whether a quantifier may follow.
+priv fn Parser.term(mut p: Parser, depth: u64) -> (u64, bool) fails { BundleError } {
+    if p.quantifier()? is .Some(_) { fail bad("nothing to repeat") }
+    let c = p.input[p.at]
+    p.at += 1
+    if c == '^' { return (p.add(.At { place: .Start }), false) }
+    if c == '$' { return (p.add(.At { place: .End }), false) }
+    if c == '(' { return p.group(depth)? }
+    if c == '[' { return (p.class()?, true) }
+    if c == '.' {
+        let ends: Vec<Span> = if p.dot_all { [] } else { [Span { lo: 10, hi: 10 }, Span { lo: 13, hi: 13 }, Span { lo: 0x2028, hi: 0x2029 }] }
+        return (p.chars(ends, true), true)
+    }
+    if c == '\\' {
+        if p.take('b') { return (p.add(.At { place: .WordEdge }), false) }
+        if p.take('B') { return (p.add(.At { place: .NotWordEdge }), false) }
+        return match p.escape(false)? {
+            .One { c } => (p.one(c), true),
+            .Many { spans } => (p.chars(spans.clone(), false), true),
+        }
+    }
+    if p.unicode && (c == '{' || c == '}' || c == ']') { fail bad("lone bracket") }
+    (p.one(c), true)
+}
+
+/// What follows a `(`, with its `)`.
+priv fn Parser.group(mut p: Parser, depth: u64) -> (u64, bool) fails { BundleError } {
+    let look: Option<bool> = .None
+    if p.take('?') {
+        if p.take('=') {
+            look = .Some(false)
+        } else if p.take('!') {
+            look = .Some(true)
+        } else if p.take('<') {
+            if p.take('=') || p.take('!') { fail bad("lookbehind is not supported") }
+            p.name()?
+        } else if !p.take(':') {
+            fail bad("invalid or unsupported group")
+        }
+    }
+    let body = p.either(depth + 1)?
+    if !p.take(')') { fail bad("unterminated group") }
+    if look is .Some(negated) { return (p.add(.Look { body, negated }), !p.unicode) }
+    (body, true)
+}
+
+/// The name of a group and its `>`. It has no use here, but a bad one is an error in JavaScript.
+priv fn Parser.name(mut p: Parser) fails { BundleError } {
+    let name: Vec<u32> = []
+    while p.peek(0) is .Some(c) && (c == '$' || c >= 128 || is_word_char(c)) {
+        name.push(c)
+        p.at += 1
+    }
+    if name.is_empty() || is_digit_char(name[0]) || !p.take('>') { fail bad("invalid group name") }
+    if p.names.contains(name) { fail bad("duplicate group name") }
+    p.names.push(name)
+}
+
+/// `size` hexadecimal digits, or nothing read.
+priv fn Parser.hex(mut p: Parser, size: u64) -> Option<u32> {
+    let value: u32 = 0
+    for i in 0..size {
+        let digit = hex_value(p.peek(i)?)?
+        value = value * 16 + digit
+    }
+    p.at += size
+    .Some(value)
+}
+
+/// What follows `\u`: four digits, or with the `u` flag also a surrogate pair or `{..}`.
+priv fn Parser.unicode_escape(mut p: Parser) -> Option<u32> {
+    if p.unicode && p.take('{') {
+        let value: u32 = 0
+        let start = p.at
+        while p.peek(0) is .Some(c) && hex_value(c) is .Some(digit) {
+            value = value * 16 + digit
+            if value > LAST_SCALAR { return .None }
+            p.at += 1
+        }
+        return if p.at > start && p.take('}') { .Some(value) } else { .None }
+    }
+    let high = p.hex(4)?
+    let after = p.at
+    if p.unicode && high >= 0xD800 && high <= 0xDBFF && p.take('\\') && p.take('u') {
+        if p.hex(4) is .Some(low) && low >= 0xDC00 && low <= 0xDFFF {
+            return .Some(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00))
+        }
+    }
+    p.at = after
+    .Some(high)
+}
+
+/// What follows a `\`.
+priv fn Parser.escape(mut p: Parser, in_class: bool) -> Atom fails { BundleError } {
+    let .Some(c) = p.peek(0) else { fail bad("\\ at the end") }
+    p.at += 1
+    if c == 'd' { return .Many { spans: digit_spans() } }
+    if c == 'D' { return .Many { spans: all_but(digit_spans()) } }
+    if c == 'w' { return .Many { spans: word_spans() } }
+    if c == 'W' { return .Many { spans: all_but(word_spans()) } }
+    if c == 's' { return .Many { spans: space_spans() } }
+    if c == 'S' { return .Many { spans: all_but(space_spans()) } }
+    if c == 't' { return .One { c: 9 } }
+    if c == 'n' { return .One { c: 10 } }
+    if c == 'v' { return .One { c: 11 } }
+    if c == 'f' { return .One { c: 12 } }
+    if c == 'r' { return .One { c: 13 } }
+    if c == 'b' && in_class { return .One { c: 8 } }
+    if c == '0' && !(p.peek(0) is .Some(next) && is_digit_char(next)) { return .One { c: 0 } }
+    if is_digit_char(c) || c == 'k' { fail bad("backreferences and octal escapes are not supported") }
+    if c == 'c' {
+        if p.peek(0) is .Some(letter) && is_letter_char(letter) {
+            p.at += 1
+            return .One { c: letter & 31 }
+        }
+        fail bad("invalid or unsupported control escape")
+    }
+    if c == 'x' && p.hex(2) is .Some(value) { return .One { c: value } }
+    if c == 'u' && p.unicode_escape() is .Some(value) { return .One { c: value } }
+    if p.unicode {
+        let syntax = c < 128 && "^$$\\.*+?()[]{}|/".contains(std.text.from_scalar(c))
+        if !syntax && !(in_class && c == '-') { fail bad("invalid or unsupported escape") }
+    }
+    .One { c }
+}
+
+/// What follows a `[`, with its `]`.
+priv fn Parser.class(mut p: Parser) -> u64 fails { BundleError } {
+    let negated = p.take('^')
+    let spans: Vec<Span> = []
+    while !p.take(']') {
+        let low = p.member()?
+        // A `-` before the end stands for itself.
+        let ranges = p.peek(0) == .Some('-') && p.peek(1) is .Some(after) && after != ']'
+        if !ranges {
+            push_atom(mut spans, low)
+            continue
+        }
+        p.at += 1
+        let high = p.member()?
+        if low is .One { c: lo } && high is .One { c: hi } {
+            if lo > hi { fail bad("range out of order in a character class") }
+            spans.push(Span { lo, hi })
+        } else {
+            if p.unicode { fail bad("invalid range in a character class") }
+            push_atom(mut spans, low)
+            push_atom(mut spans, .One { c: '-' })
+            push_atom(mut spans, high)
+        }
+    }
+    p.chars(spans, negated)
+}
+
+priv fn Parser.member(mut p: Parser) -> Atom fails { BundleError } {
+    let .Some(c) = p.peek(0) else { fail bad("unterminated character class") }
+    p.at += 1
+    if c == '\\' { p.escape(true)? } else { .One { c } }
+}
+
+priv fn push_atom(mut spans: Vec<Span>, atom: Atom) {
+    match atom {
+        .One { c } => spans.push(Span { lo: c, hi: c }),
+        .Many { spans: more } => { for span in more { spans.push(span) } },
+    }
+}
+
+priv struct Compiler {
+    states: Vec<State>
+    /// The node of each lookahead. Its block has the place after this one.
+    looks: Vec<u64>
+    /// Bounds the time too, for a count of something that has no states.
+    steps: u64
+}
+
+priv fn Compiler.add(mut c: Compiler, state: State) -> u64 {
+    c.states.push(state)
+    c.states.len() - 1
+}
+
+/// Adds the states for `at` that go on to `next`, and answers the first.
+priv fn Compiler.node(mut c: Compiler, nodes: Vec<Node>, at: u64, next: u64) -> u64 fails { BundleError } {
+    c.steps += 1
+    if c.steps > MAX_STATES { fail bad("too large") }
+    match nodes[at] {
+        .Empty => next,
+        .Chars { set } => c.add(.Chars { set, next }),
+        .At { place } => c.add(.At { place, next }),
+        .Look { body, negated } => {
+            c.looks.push(body)
+            c.add(.Look { block: c.looks.len(), negated, next })
+        },
+        .Seq { items } => {
+            let to = next
+            for i in 0..items.len() { to = c.node(nodes, items[items.len() - 1 - i], to)? }
+            to
+        },
+        .Either { items } => {
+            let to = c.node(nodes, items[items.len() - 1], next)?
+            for i in 1..items.len() {
+                let other = c.node(nodes, items[items.len() - 1 - i], next)?
+                to = c.add(.Split { a: other, b: to })
+            }
+            to
+        },
+        .Repeat { body, min, max } => {
+            let to = next
+            if max is .Some(high) {
+                for _ in min..high {
+                    let again = c.node(nodes, body, to)?
+                    to = c.add(.Split { a: again, b: next })
+                }
+            } else {
+                to = c.add(.Split { a: next, b: next })
+                let again = c.node(nodes, body, to)?
+                c.states[to] = State.Split { a: again, b: next }
+            }
+            for _ in 0..min { to = c.node(nodes, body, to)? }
+            to
+        },
+    }
+}
+
+priv fn parse_regex(mut p: Parser) -> JsRegex fails { BundleError } {
+    let root = p.either(0)?
+    if p.at < p.input.len() { fail bad("unmatched )") }
+    let c = Compiler { states: [], looks: [], steps: 0 }
+    let blocks: Vec<Block> = []
+    // A lookahead waits here, so the states of a block have no others between them.
+    while blocks.len() <= c.looks.len() {
+        let node = if blocks.is_empty() { root } else { c.looks[blocks.len() - 1] }
+        let first = c.add(.Accept)
+        let entry = c.node(p.nodes, node, first)?
+        blocks.push(Block { first, end: c.states.len(), entry })
+    }
+    let sources: Vec<Vec<u64>> = []
+    for _ in c.states { sources.push([]) }
+    for i in 0..c.states.len() {
+        match c.states[i] {
+            .Accept | .Chars { .. } => {},
+            .Split { a, b } => {
+                sources[a].push(i)
+                if b != a { sources[b].push(i) }
+            },
+            .At { next, .. } => sources[next].push(i),
+            .Look { next, .. } => sources[next].push(i),
+        }
+    }
+    JsRegex {
+        states: std.mem.take(mut c.states),
+        sources,
+        blocks,
+        sets: std.mem.take(mut p.sets),
+        ignore_case: p.ignore_case,
+        multiline: false,
+        unicode: p.unicode,
+    }
+}
+
+/// Compiles what stands between the slashes of a JavaScript expression. The flags `g` and `y` do not
+/// change which files match, so they are left out as in Rattlepack. Fails for what JavaScript
+/// refuses, and for backreferences, octal escapes, lookbehind, `\p`, inline flags and the `v` flag.
+/// Letters outside of ASCII never equal one inside, which JavaScript does with `iu` for `ſ` and the
+/// Kelvin sign.
+pub fn compile_js_regex(pattern: str, flags: str) -> JsRegex fails { BundleError } {
+    let seen: str = ""
+    for flag in flags.chars() {
+        let text = std.text.from_scalar(flag)
+        if text == "g" || text == "y" { continue }
+        if !"dimsu".contains(text) || seen.contains(text) {
+            fail BundleError { message: "/$pattern/$flags: invalid or unsupported flags" }
+        }
+        seen.push(text)
+    }
+    let unicode = seen.contains("u")
+    let p = Parser {
+        input: units_of(pattern, unicode),
+        at: 0,
+        nodes: [],
+        sets: [],
+        names: [],
+        ignore_case: seen.contains("i"),
+        dot_all: seen.contains("s"),
+        unicode,
+    }
+    let re = try { parse_regex(mut p)? } catch {
+        BundleError { message } => fail BundleError { message: "/$pattern/$flags: $message" },
+    }
+    re.multiline = seen.contains("m")
+    re
+}
+
+priv fn CharSet.has(set: CharSet, c: u32) -> bool {
+    for span in set.spans {
+        if c >= span.lo && c <= span.hi { return true }
+    }
+    false
+}
+
+priv fn JsRegex.takes(re: JsRegex, set: u64, c: u32) -> bool {
+    let chars = re.sets[set]
+    let found = chars.has(c) || (re.ignore_case && (chars.has(upper_of(c)) || chars.has(lower_of(c))))
+    found != chars.negated
+}
+
+priv fn JsRegex.holds(re: JsRegex, place: Place, input: [u32], at: u64) -> bool {
+    let edge = (at > 0 && is_word_char(input[at - 1])) != (at < input.len() && is_word_char(input[at]))
+    match place {
+        .Start => at == 0 || (re.multiline && is_line_end(input[at - 1])),
+        .End => at == input.len() || (re.multiline && is_line_end(input[at])),
+        .WordEdge => edge,
+        .NotWordEdge => !edge,
+    }
+}
+
+/// Whether the expression matches anywhere in `text`.
+///
+/// It goes from the end of the text to its start. At each place it finds the states that can still
+/// accept, from those one character on. A lookahead has its answer there before its owner asks.
+pub fn JsRegex.is_match(re: JsRegex, text: str) -> bool {
+    let input = units_of(text, re.unicode)
+    let count = re.states.len()
+    let later = Vec.filled(count, false)
+    let todo: Vec<u64> = []
+    for back in 0..=input.len() {
+        let at = input.len() - back
+        let live = Vec.filled(count, false)
+        for i in 0..re.blocks.len() {
+            let block = re.blocks[re.blocks.len() - 1 - i]
+            for s in block.first..block.end {
+                let accepts = match re.states[s] {
+                    .Accept => true,
+                    .Chars { set, next } => later[next] && re.takes(set, input[at]),
+                    _ => false,
+                }
+                if accepts {
+                    live[s] = true
+                    todo.push(s)
+                }
+            }
+            while (try todo.pop()) is .Ok(s) {
+                for source in re.sources[s] {
+                    if live[source] { continue }
+                    let open = match re.states[source] {
+                        .At { place, .. } => re.holds(place, input, at),
+                        .Look { block: inner, negated, .. } => live[re.blocks[inner].entry] != negated,
+                        _ => true,
+                    }
+                    if !open { continue }
+                    live[source] = true
+                    todo.push(source)
+                }
+            }
+        }
+        if live[re.blocks[0].entry] { return true }
+        later = live
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Files
+
+/// The arguments of one `require.context` call. The defaults are those of Metro.
+pub struct ContextSpec {
+    pub directory: str
+    pub recursive: bool = true
+    pub pattern: str = ".*"
+    pub flags: str = ""
+    pub mode: str = "sync"
+}
+
+/// A file of the context. `request` is its key in `keys()`. For an asset, `abs_path` is the name
+/// without a density or platform, which need not exist: `resolve_asset` finds the files for it.
+pub struct ContextEntry {
+    pub request: str
+    pub abs_path: str
+    pub is_asset: bool
+    pub is_async: bool
+}
+
+/// `code` is the body of a factory for `BundleModule.code`, and `entries[i]` is the module whose ID
+/// belongs at `dep_ids[i]`. A file added to one of `observed_dirs` may change the context.
+pub struct ContextModule {
+    pub virtual_path: str
+    pub code: str
+    pub entries: Vec<ContextEntry>
+    pub observed_dirs: Vec<str>
+}
+
+/// What the transform puts in place of the arguments of a call. The fields are JSON, so that two
+/// different calls never have one key.
+pub fn context_request_key(directory: str, recursive: bool, pattern: str, flags: str, mode: str) -> str {
+    "__bp_context:${std.json.encode(directory)}|$recursive|${std.json.encode(pattern)}|${std.json.encode(flags)}|${std.json.encode(mode)}"
+}
+
+pub fn is_source_ext(path: str) -> bool {
+    for ext in [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".json"] {
+        if path.ends_with(ext) { return true }
+    }
+    false
+}
+
+/// The path of an asset for all its densities and platforms: `a/icon.png` for `a/icon@2x.ios.png`.
+/// `.None` when `platform` does not use this file.
+priv fn asset_path(file: str, platform: str) -> Option<str> {
+    let leaf = std.path.file_name(file) ?? ""
+    let ext: view str = leaf[ext_at(leaf)..]
+    let stem: view str = leaf[..leaf.len() - ext.len()]
+    let name = base_name(stem)
+    // `@2x.png` has no other name.
+    if name.is_empty() { return .Some(file.clone()) }
+    let part: view str = stem[name.len()..]
+    let (_, end) = read_scale(part)?
+    let suffix: view str = part[end..]
+    if !suffix.is_empty() && suffix != ".native" && suffix[1..] != platform { return .None }
+    .Some("${file[..file.len() - leaf.len()]}$name$ext")
+}
+
+/// A link to a directory. `real` is where it leads.
+priv struct DirLink {
+    path: str
+    real: str
+}
+
+priv fn is_within(path: str, root: str) -> bool {
+    path == root || root == "/" || path.starts_with("$root/")
+}
+
+/// The files below `root`, in no order. A link that leads out of `root` is not followed, and neither
+/// is one to a directory that the walk has read.
+priv fn context_files(root: str, recursive: bool, mut observed: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    let real_root = try { std.sys.Fs.resolve(root)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound | .NotDir => {
+            observed.push(root.clone())
+            return files
+        },
+        _ => ?,
+    }
+    let visited: Set<str> = Set.new()
+    let todo: Vec<str> = [root.clone()]
+    let links: Vec<DirLink> = []
+    while !todo.is_empty() {
+        while (try todo.pop()) is .Ok(dir) {
+            observed.push(dir.clone())
+            let real: str = ""
+            let entries: Vec<std.sys.DirEntry> = []
+            try {
+                real = std.sys.Fs.resolve(dir)?
+                entries = std.sys.Fs.list(real)?
+            } catch {
+                std.sys.IoError { kind, .. } if kind is .NotFound | .NotDir => continue,
+                _ => ?,
+            }
+            visited.insert(real)
+            for entry in entries {
+                if entry.name is "__tests__" | ".git" | ".hg" | ".sl" { continue }
+                let file = std.path.join(dir, entry.name)
+                if entry.kind is .Symlink {
+                    let target: str = ""
+                    // A link to nothing, or to itself, is not a file.
+                    let kind = try {
+                        target = std.sys.Fs.resolve(file)?
+                        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file))?.kind
+                    } catch { std.sys.IoError { .. } => continue }
+                    if !is_within(target, real_root) { continue }
+                    if kind is .File {
+                        files.push(file)
+                    } else if kind is .Dir && recursive {
+                        links.push(DirLink { path: file, real: target })
+                    }
+                } else if entry.kind is .File {
+                    files.push(file)
+                } else if entry.kind is .Dir && recursive {
+                    todo.push(file)
+                }
+            }
+        }
+        // Links wait for the directories themselves, so that a file keeps its own path as its key
+        // whatever the order of the listing.
+        links.sort_by { a, b => a.path.cmp(b.path) }
+        for link in links {
+            if visited.insert(link.real.clone()) { todo.push(link.path.clone()) }
+        }
+        links = []
+    }
+    files
+}
+
+/// A key without its `./`.
+priv fn below(request: str) -> str {
+    if request.starts_with("./") { request[2..].clone() } else { request.clone() }
+}
+
+priv fn context_entries(root: str, files: Vec<str>, re: JsRegex, platform: str, is_async: bool) -> Vec<ContextEntry>
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let entries: Vec<ContextEntry> = []
+    let taken: Set<str> = Set.new()
+    for file in files {
+        let is_asset = is_asset_ext(file)
+        if !is_asset && !is_source_ext(file) { continue }
+        let relative = std.path.relative(root, file)
+        if !re.is_match("./$relative") { continue }
+        let abs_path = std.sys.Fs.resolve(file)?
+        if is_asset {
+            let .Some(key) = asset_path(relative, platform) else { continue }
+            let .Some(path) = asset_path(abs_path, platform) else { continue }
+            relative = key
+            abs_path = path
+        }
+        // As in Metro, a hidden file at the top has no `./`.
+        let request = if relative.starts_with(".") { relative } else { "./$relative" }
+        if !taken.insert(request.clone()) { continue }
+        entries.push(ContextEntry { request, abs_path, is_asset, is_async })
+    }
+    entries
+}
+
+// ---------------------------------------------------------------------------------------------
+// Output
+
+priv fn context_code(entries: Vec<ContextEntry>, mode: str) -> str {
+    let out: str = "var map = Object.defineProperties({}, {"
+    for i in 0..entries.len() {
+        let load = if entries[i].is_async {
+            "Promise.resolve().then(function(){return _$$$$_IMPORT_ALL(_dependencyMap[$i]);})"
+        } else {
+            "_$$$$_REQUIRE(_dependencyMap[$i])"
+        }
+        out.push(if i > 0 { ",\n" } else { "\n" })
+        out.push("  ${quoted(entries[i].request)}: {enumerable: true, get: function() { return $load; }}")
+    }
+    out.push("\n});\nfunction context(name) {\n")
+    // A caller of an asynchronous context looks for the error in the promise.
+    let stop = if mode == "sync" { "throw e;" } else { "return Promise.reject(e);" }
+    if entries.is_empty() {
+        out.push("  var e = Error(\"No modules in context\"); e.code = \"MODULE_NOT_FOUND\"; $stop\n")
+    } else {
+        out.push("  if (!Object.prototype.hasOwnProperty.call(map, name)) { var e = Error(\"Cannot find module '\" + name + \"'\"); e.code = \"MODULE_NOT_FOUND\"; $stop }\n")
+        out.push(if mode == "eager" { "  return Promise.resolve().then(function(){ return map[name]; });\n" } else { "  return map[name];\n" })
+    }
+    out.push("}\ncontext.keys = function() { return Object.keys(map); };\n")
+    out.push("context.resolve = function() { throw Error(\"require.context().resolve is not supported\"); };\n")
+    out.push("module.exports = context;")
+    out
+}
+
+/// The module that `require.context` returns for the files below `dir`, the absolute path of
+/// `spec.directory`. A directory that does not exist gives a context without files.
+///
+/// All densities of an image are one entry, and an image for another platform is none. Source files
+/// for every platform are there, as in Metro.
+pub fn build_context_module(dir: str, spec: ContextSpec, platform: str) -> ContextModule needs { std.sys.Fs } fails { BundleError } {
+    if !(spec.mode is "sync" | "eager" | "lazy" | "lazy-once") {
+        fail BundleError { message: "require.context needs one of sync, eager, lazy, lazy-once, not ${quoted(spec.mode)}" }
+    }
+    let re = compile_js_regex(spec.pattern, spec.flags)?
+    let root = std.path.normalize(dir)
+    let observed_dirs: Vec<str> = []
+    let entries = try {
+        let files = context_files(root, spec.recursive, mut observed_dirs)?
+        // Which of several densities comes first is the same every time.
+        files.sort()
+        context_entries(root, files, re, platform, spec.mode.starts_with("lazy"))?
+    } catch {
+        std.sys.IoError { kind, path } => fail BundleError { message: "require.context: $path: ${kind.message()}" },
+    }
+    // The order of the paths, as if every key had its `./`.
+    entries.sort_by { a, b => below(a.request).cmp(below(b.request)) }
+    observed_dirs.sort()
+    let hash = std.crypto.Sha256.new()
+    hash.update(context_request_key(spec.directory, spec.recursive, spec.pattern, spec.flags, spec.mode))
+    let id = std.enc.hex_str(hash.finish())
+    ContextModule {
+        virtual_path: "\0bloodpack:context:$root?${id[..16]}",
+        code: context_code(entries, spec.mode),
+        entries,
+        observed_dirs,
+    }
+}

@@ -985,3 +985,281 @@ test "live symbolicate takes the map of the bundle that a frame names" {
         s.close()
     }
 }
+
+priv fn rn_send(mut s: HmrServer, fd: i32, text: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let frame = client_frame(129, text)
+    send_all(mut s, fd, frame)?
+}
+
+priv fn register(url: str) -> str { "{\"type\":\"register-entrypoints\",\"entryPoints\":[\"$url\"]}" }
+
+priv fn expect_exact(mut s: HmrServer, fd: i32, mut c: Client, want: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let frame = next_frame(mut s, fd, mut c)?
+    assert frame.first == 129
+    assert frame.text == want
+}
+
+priv fn expect_registered(mut s: HmrServer, fd: i32, mut c: Client)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError } {
+    expect_exact(mut s, fd, mut c, "{\"type\":\"bundle-registered\"}")?
+    expect_exact(mut s, fd, mut c, update_start_json(true))?
+    expect_exact(mut s, fd, mut c, update_done_json())?
+}
+
+test "a hot socket without entry and revision is React Native's, behind the same gate" {
+    for target in ["/hot", "/hot?", "/hot?bundleEntry=index.js&platform=ios"] {
+        assert get(target) is .Some(.RnHotWs)
+    }
+    for target in ["/hot?revision=1", "/hot?entry=index.js", "/blood-hot", "/rattle-hot"] {
+        assert get(target) is .None
+    }
+    let foreign = parse_route("GET", "/hot", .Some("localhost:8081"), .Some("http://evil.com"), .None,
+        "127.0.0.1", 8081, .None)
+    assert foreign is .None
+}
+
+test "modules for React Native are wrapped once" {
+    assert bundle_registered_json() == "{\"type\":\"bundle-registered\"}"
+    let wrapped = metro_modules_json("[[7,\"a\"],{\"module\":[8,\"b\"],\"sourceURL\":\"u\"}]")
+    assert wrapped is .Some(text) && text == "[{\"module\":[7,\"a\"],\"sourceMappingURL\":\"\",\"sourceURL\":\"\"},{\"module\":[8,\"b\"],\"sourceURL\":\"u\"}]"
+    assert metro_modules_json("") is .Some(empty) && empty == "[]"
+    assert metro_modules_json("[7]") is .None
+    assert metro_modules_json("[{}]") is .None
+}
+
+test "live React Native registers, logs and gets updates" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Clock.Live } {
+        let s = start()?
+        s.store.set_bundle("ios", "index.tsx", "v1", "", "1")
+        let c = Client { got: std.bytes.Bytes.new() }
+        let fd = open_socket(mut s, mut c, "/hot", true)?
+        settle(mut s)?
+        assert s.client_count() == 1
+        assert c.got.len() == 0
+        // Nothing is sent before a bundle is registered.
+        assert s.publish_update("ios", "index.tsx", "1", "1", "", "", "") == 0
+        let port = s.bound_port()
+        rn_send(mut s, fd, register("http://127.0.0.1:$port/index.tsx.bundle?platform=ios&dev=true"))?
+        expect_registered(mut s, fd, mut c)?
+        rn_send(mut s, fd, "{\"type\":\"log-opt-in\"}")?
+        rn_send(mut s, fd, "{\"type\":\"log\",\"level\":\"log\",\"data\":[\"hi\"]}")?
+        let long = std.text.repeat("a", 5000)
+        rn_send(mut s, fd, "{\"type\":\"log\",\"level\":\"log\",\"data\":[\"$long\"]}")?
+        settle(mut s)?
+        assert s.client_count() == 1
+        assert s.publish_update("android", "index.tsx", "1", "2", "", "", "") == 0
+        assert s.publish_update("ios", "index.tsx", "1", "2", "", "[[1,\"code\"]]", "") == 1
+        expect_exact(mut s, fd, mut c, update_start_json(false))?
+        expect_text(mut s, fd, mut c, "\"revisionId\":\"2\",\"isInitialUpdate\":false,\"added\":[],\"modified\":[{\"module\":[1,\"code\"],\"sourceMappingURL\":\"\",\"sourceURL\":\"\"}]")?
+        expect_exact(mut s, fd, mut c, update_done_json())?
+        // An update that can't be applied asks for a reload in Metro's words.
+        assert s.publish_update("ios", "index.tsx", "9", "10", "", "[[1,\"x\"]]", "") == 1
+        expect_text(mut s, fd, mut c, "\"type\":\"RevisionNotFoundError\"")?
+        hang_up(fd)
+        s.close()
+    }
+}
+
+test "live React Native sees build errors, also when it registers late" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Clock.Live } {
+        let s = start()?
+        s.store.set_bundle("android", "index.js", "v1", "", "1")
+        let url = "http://10.0.2.2:8081/index.bundle//&platform=android&dev=true"
+        let c = Client { got: std.bytes.Bytes.new() }
+        let fd = open_socket(mut s, mut c, "/hot", false)?
+        rn_send(mut s, fd, register(url))?
+        expect_registered(mut s, fd, mut c)?
+        assert s.publish_error("android", "index.js", "TransformError", "boom") == 1
+        expect_exact(mut s, fd, mut c, error_json("TransformError", "boom"))?
+        let late = Client { got: std.bytes.Bytes.new() }
+        let other = open_socket(mut s, mut late, "/hot", false)?
+        // React Native's URL when it knows no bundle URL.
+        rn_send(mut s, other, register("http://localhost:8081/hot?bundleEntry=index.js&platform=android"))?
+        expect_exact(mut s, other, mut late, bundle_registered_json())?
+        expect_exact(mut s, other, mut late, error_json("TransformError", "boom"))?
+        assert s.clear_error("android", "index.js") == 2
+        // The overlay goes away only for an `update`, also an empty one.
+        expect_exact(mut s, fd, mut c, update_start_json(false))?
+        expect_exact(mut s, fd, mut c, update_json("1", "[]", "[]", "[]"))?
+        expect_exact(mut s, fd, mut c, update_done_json())?
+        hang_up(fd)
+        hang_up(other)
+        s.close()
+    }
+}
+
+test "live React Native's Expo entry is the main entry" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/app")?
+        let s = HmrServer.bind(ServerConfig { port: 0, project_root: "/app", main_entry: .Some("src/main.tsx") })?
+        s.store.set_bundle("ios", "src/main.tsx", "v1", "", "1")
+        let c = Client { got: std.bytes.Bytes.new() }
+        let fd = open_socket(mut s, mut c, "/hot", false)?
+        rn_send(mut s, fd, register("http://localhost:8081/.expo/.virtual-metro-entry.bundle?platform=ios"))?
+        expect_registered(mut s, fd, mut c)?
+        assert s.publish_error("ios", "src/main.tsx", "TransformError", "boom") == 1
+        expect_text(mut s, fd, mut c, "\"message\":\"boom\"")?
+        hang_up(fd)
+        s.close()
+    }
+}
+
+test "live React Native's beat is a ping, not a message it does not know" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/app")?
+        let s = HmrServer.bind(ServerConfig { host: "0.0.0.0", port: 0, project_root: "/app", heartbeat_ms: 10 })?
+        let c = Client { got: std.bytes.Bytes.new() }
+        let fd = open_socket(mut s, mut c, "/hot", false)?
+        let beat = next_frame(mut s, fd, mut c)?
+        assert beat.first == 137
+        hang_up(fd)
+        s.close()
+    }
+}
+
+test "live React Native is closed for a message it may not send" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Clock.Live } {
+        let s = start()?
+        let many = std.text.repeat("\"/a.bundle?platform=ios\",", 16)
+        for bad in ["not json", "{}", "[]", "{\"type\":1}", "{\"type\":\"nope\"}", "{\"type\":\"log\"} x",
+                    "{\"type\":\"register-entrypoints\"}",
+                    "{\"type\":\"register-entrypoints\",\"entryPoints\":[1]}",
+                    "{\"type\":\"register-entrypoints\",\"entryPoints\":[\"http://localhost:8081/index.bundle\"]}",
+                    "{\"type\":\"register-entrypoints\",\"entryPoints\":[${many}\"/a.bundle?platform=ios\"]}"] {
+            let frame = client_frame(129, bad)
+            assert close_status(mut s, "/hot", frame)? == 1008
+        }
+        let binary = client_frame(130, "{\"type\":\"log\"}")
+        assert close_status(mut s, "/hot", binary)? == 1008
+        let huge: Vec<u8> = Vec.filled(65537, 'a')
+        let oversized = client_frame(129, huge)
+        assert close_status(mut s, "/hot", oversized)? == 1009
+        let forged = request_line(s, "GET /hot", "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: http://evil.com\r\n")
+        assert roundtrip(mut s, forged)?.starts_with("HTTP/1.1 403 ")
+        assert fetch(mut s, "/hot")?.starts_with("HTTP/1.1 403 ")
+        s.close()
+    }
+}
+
+test "live React Native gets every error after the last update-start" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Clock.Live } {
+        let s = start()?
+        s.store.set_bundle("ios", "a.js", "v1", "", "1")
+        s.store.set_bundle("ios", "b.js", "v1", "", "1")
+        let _ = s.publish_error("ios", "a.js", "TransformError", "boom")
+        let a = "\"http://localhost:8081/a.bundle?platform=ios\""
+        let b = "\"http://localhost:8081/b.bundle?platform=ios\""
+        for list in ["$a,$b", "$b,$a"] {
+            let c = Client { got: std.bytes.Bytes.new() }
+            let fd = open_socket(mut s, mut c, "/hot", false)?
+            rn_send(mut s, fd, "{\"type\":\"register-entrypoints\",\"entryPoints\":[$list]}")?
+            expect_registered(mut s, fd, mut c)?
+            expect_exact(mut s, fd, mut c, bundle_registered_json())?
+            expect_exact(mut s, fd, mut c, error_json("TransformError", "boom"))?
+            hang_up(fd)
+        }
+        s.close()
+    }
+}
+
+test "live React Native is told that a bundle is not there" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Clock.Live } {
+        let s = start()?
+        s.store.set_bundle("ios", "b.js", "v1", "", "1")
+        let missing = "\"http://localhost:8081/missing.bundle?platform=ios\""
+        let b = "\"http://localhost:8081/b.bundle?platform=ios\""
+        let c = Client { got: std.bytes.Bytes.new() }
+        let fd = open_socket(mut s, mut c, "/hot", false)?
+        rn_send(mut s, fd, "{\"type\":\"register-entrypoints\",\"entryPoints\":[$missing,$b]}")?
+        expect_registered(mut s, fd, mut c)?
+        expect_exact(mut s, fd, mut c, error_json("GraphNotFoundError", "The bundle for missing.js (ios) was not found"))?
+        // The missing bundle is not followed.
+        assert s.publish_error("ios", "missing.js", "TransformError", "boom") == 0
+        // With a stored error it is, so that the fix reaches the client.
+        let late = Client { got: std.bytes.Bytes.new() }
+        let other = open_socket(mut s, mut late, "/hot", false)?
+        rn_send(mut s, other, register("http://localhost:8081/missing.bundle?platform=ios"))?
+        expect_exact(mut s, other, mut late, bundle_registered_json())?
+        expect_exact(mut s, other, mut late, error_json("TransformError", "boom"))?
+        assert s.clear_error("ios", "missing.js") == 1
+        expect_exact(mut s, other, mut late, update_start_json(false))?
+        expect_exact(mut s, other, mut late, update_json("", "[]", "[]", "[]"))?
+        expect_exact(mut s, other, mut late, update_done_json())?
+        hang_up(fd)
+        hang_up(other)
+        s.close()
+    }
+}
+
+/// A `register-entrypoints` message for the bundles `m<from>` to `m<to - 1>`.
+priv fn register_range(from: u64, to: u64) -> str {
+    let list: str = ""
+    for i in from..to {
+        if !list.is_empty() { list.push(",") }
+        list.push("\"http://localhost:8081/m$i.bundle?platform=ios\"")
+    }
+    "{\"type\":\"register-entrypoints\",\"entryPoints\":[$list]}"
+}
+
+test "live React Native is closed before it follows a 65th bundle" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Clock.Live } {
+        let s = start()?
+        for i in 0u64..65 { s.store.set_bundle("ios", "m$i.js", "v1", "", "1") }
+        let c = Client { got: std.bytes.Bytes.new() }
+        let fd = open_socket(mut s, mut c, "/hot", false)?
+        for batch in 0u64..4 {
+            let first = batch * 16
+            rn_send(mut s, fd, register_range(first, if batch == 3 { 63 } else { first + 16 }))?
+            for _ in first..(if batch == 3 { 63 } else { first + 16 }) { expect_registered(mut s, fd, mut c)? }
+        }
+        // One of the two would fit, but the message is refused as a whole.
+        rn_send(mut s, fd, register_range(63, 65))?
+        let refused = next_frame(mut s, fd, mut c)?
+        let status: [u8; 2] = [0x03, 0xf0]
+        assert refused.first == 136 && std.bytes.eq(refused.bytes, status)
+        // A bundle that is followed already takes no new place.
+        let again = Client { got: std.bytes.Bytes.new() }
+        let other = open_socket(mut s, mut again, "/hot", false)?
+        for batch in 0u64..4 {
+            let first = batch * 16
+            rn_send(mut s, other, register_range(first, first + 16))?
+            for _ in 0..16 { expect_registered(mut s, other, mut again)? }
+        }
+        rn_send(mut s, other, register_range(0, 16))?
+        for _ in 0..16 { expect_registered(mut s, other, mut again)? }
+        hang_up(fd)
+        hang_up(other)
+        s.close()
+    }
+}
+
+test "a broken query does not make a hot socket React Native's" {
+    for target in ["/hot?entry=%ZZ", "/hot?revision=%00", "/hot?entry", "/hot?e%6Etry=%ZZ",
+                   "/hot?platform=%ZZ", "/hot?platform=%00", "/hot?entry=%ZZ&revision=1&platform=ios",
+                   "/hot?entry=index.js&revision=%00&platform=ios"] {
+        assert get(target) is .None
+    }
+    assert get("/hot?bundleEntry=index.js&platform=ios") is .Some(.RnHotWs)
+}
+
+test "modified modules for React Native go through __accept" {
+    let call = "(function(f,id,d){if(typeof globalThis.__accept!==\"function\"||!globalThis.__accept(id,f,d,{\"7\":[1]})){throw Error(\"Bloodpack HMR: full reload required\");}})(function(){\"a\"},7,[]);"
+    let text = quoted(call)
+    let code = quoted("__d(function(){\"a\"},7,[]);")
+    let pair = rn_modified_json("[[7,$code]]", "{\"7\":[1]}")
+    assert pair is .Some(got) && got == "[{\"module\":[7,$text],\"sourceMappingURL\":\"\",\"sourceURL\":\"\"}]"
+    let object = rn_modified_json("[{\"sourceURL\":\"u\",\"module\":[7,$code],\"x\":{\"y\":1}}]", "{\"7\":[1]}")
+    assert object is .Some(got) && got == "[{\"sourceURL\":\"u\",\"module\":[7,$text],\"x\":{\"y\":1}}]"
+    // Without parents, or with something that is not one object, the code gets `{}`.
+    for inverse in ["", "[1]", "{} x", "{\"a\":"] {
+        assert rn_modified_json("[[7,$code]]", inverse) is .Some(got) && got.contains("__accept(id,f,d,{})")
+    }
+    // Added modules and other code stay as they are.
+    assert metro_modules_json("[[7,$code]]") is .Some(got) && got.contains(code)
+    assert rn_modified_json("[[7,\"x\"]]", "") is .Some(got) && got.contains("[7,\"x\"]")
+}

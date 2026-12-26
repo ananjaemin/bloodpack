@@ -78,3 +78,66 @@ priv fn fold_request(t: Vec<Token>,start: u64,end: u64) -> Option<str> {
     }
     .Some(move out)
 }
+
+pub fn context_request_key(directory:str,recursive:bool,pattern:str,flags:str,mode:str) -> str {
+    "__bp_context:${std.json.encode(directory)}|$recursive|${std.json.encode(pattern)}|${std.json.encode(flags)}|${std.json.encode(mode)}"
+}
+
+priv fn context_request(t:Vec<Token>,start:u64,end:u64) -> Option<str> {
+    let directory = ""
+    let recursive = true
+    let filter = ".*"
+    let flags = ""
+    let mode = "sync"
+    let a = start
+    let index:u64 = 0
+    while a < end {
+        let b = a
+        while b < end && t[b].raw != "," { b = next_token(t,b) }
+        let next = b+1
+        while a < b && t[a].raw == "(" && t[a].pair == b-1 {
+            a += 1
+            b -= 1
+        }
+        let p = t[a].raw
+        if b == a || index > 3 { return .None }
+        if index == 0 {
+            let .Some(dir) = fold_request(t,a,b) else { return .None }
+            directory = move dir
+        } else if p != "void" && !(p == "undefined" && b == a+1) {
+            if index == 1 {
+                if b == a+1 && (p == "true" || p == "false") { recursive = p == "true" }
+                else if b == a+2 && p == "!" {
+                    let n = std.num.parse_f64(t[a+1].raw) ?? -1.0
+                    if n < 0.0 { return .None }
+                    recursive = n == 0.0
+                } else { return .None }
+            } else if index == 2 {
+                if b == a+1 && p.starts_with("/") && p.len() >= 2 {
+                    let j = p.len()-1
+                    while j > 0 && p.byte(j) != 47 { j -= 1 }
+                    if j == 0 { return .None }
+                    filter = p[1..j].clone()
+                    flags = p[j+1..p.len()].clone()
+                } else if p == "new" && t[a+1].raw == "RegExp" && t[a+2].raw == "(" && t[a+2].pair == b-1 {
+                    let stop = if t[b-2].raw == "," { b-2 } else { b-1 }
+                    let j = a+3
+                    while j < stop && t[j].raw != "," { j = next_token(t,j) }
+                    let .Some(pat) = fold_request(t,a+3,j) else { return .None }
+                    filter = move pat
+                    if j < stop {
+                        let .Some(f) = fold_request(t,j+1,stop) else { return .None }
+                        flags = move f
+                    }
+                } else { return .None }
+            } else {
+                mode = fold_request(t,a,b) ?? ""
+                if mode != "sync" && mode != "eager" && mode != "lazy" && mode != "lazy-once" { return .None }
+            }
+        }
+        a = next
+        index += 1
+    }
+    if index == 0 { return .None }
+    .Some(context_request_key(directory,recursive,filter,flags,mode))
+}

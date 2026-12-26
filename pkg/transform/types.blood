@@ -156,7 +156,7 @@ priv fn value_end(t:Vec<Token>,i:u64) -> bool {
         }
         return false
     }
-    return p == "]" || literal(p) ||
+    return p == "]" || literal(p) || p.starts_with("/") && p.len() > 1 && p != "/=" ||
         word(byte(p,0)) && !expression_start(p) && !variable(p) && p != "function" && p != "class" && p != "import" && p != "export"
 }
 priv fn signature(t:Vec<Token>,i:u64) -> u64 {

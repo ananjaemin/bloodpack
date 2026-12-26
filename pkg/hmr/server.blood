@@ -51,6 +51,8 @@ priv const MAX_PENDING: u64 = 8_388_608
 priv const MAX_ASSET: u64 = 67_108_864
 priv const MAX_HEAD: u64 = 16_384
 priv const MAX_CLIENTS: u64 = 256
+/// How many routes one `HMRClient` follows. Entry points past this get no updates.
+priv const MAX_KEYS: u64 = 64
 priv const RECV_CHUNK: u64 = 65_536
 priv const REQUEST_NS: u64 = 30_000_000_000
 priv const CLOSING_NS: u64 = 5_000_000_000
@@ -114,6 +116,8 @@ priv enum ConnKind {
     Hot
     /// A hot client that reads Rattlepack's.
     RattleHot
+    /// React Native's `HMRClient`.
+    RnHot
     Message
 }
 
@@ -133,6 +137,8 @@ priv struct Conn {
     sent: u64 = 0
     /// The route a hot client follows.
     key: str = ""
+    /// The routes that an `HMRClient` registered.
+    keys: Vec<str> = []
     message: WsMessage = WsMessage {}
     chunks: Option<ChunkedBody> = .None
     /// When the connection is dropped, or 0 for never.
@@ -560,6 +566,7 @@ priv fn upgrade(route: Route, ws_key: str, mut c: Conn, now: u64, store: BundleS
     c.deadline = 0
     match route {
         .MessageWs => { c.kind = .Message },
+        .RnHotWs => { c.kind = .RnHot },
         .HotWs { entry, platform, key, revision, wire } => {
             let rattle = wire == .Rattle
             c.kind = if rattle { .RattleHot } else { .Hot }
@@ -648,7 +655,7 @@ priv fn on_request(mut c: Conn, now: u64, config: ServerConfig, port: u16, root:
             let answer = symbolicate(c.inbox.view_range(from, from + size), store, config.main_entry)
             answer_stack(mut c, now, answer)
         },
-        .MessageWs | .HotWs { .. } => {
+        .MessageWs | .HotWs { .. } | .RnHotWs => {
             match websocket_key(r) {
                 .Some(key) => {
                     c.inbox.consume(at + 4)
@@ -661,12 +668,79 @@ priv fn on_request(mut c: Conn, now: u64, config: ServerConfig, port: u16, root:
     }
 }
 
+/// The route key of the bundle URL that an `HMRClient` registers, read as a `GET` of it would be.
+/// Without that URL, React Native sends `/hot?bundleEntry=<entry>&platform=<platform>`.
+priv fn entry_point_key(url: str, main_entry: Option<str>) -> Option<str> {
+    let (path, query) = frame_target(url)?
+    if path == "/hot" {
+        let entry = query_param(query, "bundleEntry")?
+        path = if entry.ends_with(".bundle") { "/$entry" } else { "/$entry.bundle" }
+    }
+    let route = bundle_route(path, query, main_entry)
+    let .Some(.Bundle { key, .. }) = route else { return .None }
+    .Some(key.clone())
+}
+
+/// Answers one message of an `HMRClient`. `false` when it is not one the client may send, or when it
+/// names more bundles than a client may follow.
+priv fn on_rn_message(mut c: Conn, payload: [u8], store: BundleStore, main_entry: Option<str>) -> bool {
+    let .Some(message) = rn_message(payload) else { return false }
+    let urls: Vec<str> = match message {
+        .Log => [],
+        .Register { urls } => urls.clone(),
+    }
+    // All are read first, so a refused message registers nothing.
+    let keys: Vec<str> = []
+    for url in urls {
+        let .Some(key) = entry_point_key(url, main_entry) else { return false }
+        keys.push(key.clone())
+    }
+    // Counted before anything changes. A bundle that the store does not know is not followed.
+    let added: Vec<str> = []
+    for key in keys {
+        if c.keys.contains(key) || added.contains(key) { continue }
+        if store.routes.get_view(key) is .Some(state) && (state.has_bundle || state.error is .Some(_)) {
+            added.push(key.clone())
+        }
+    }
+    if c.keys.len() + added.len() > MAX_KEYS { return false }
+    for key in added { c.keys.push(key.clone()) }
+    // `HMRClient` forgets its compile error on `update-start`, so every error goes after the last one.
+    let errors: Vec<u8> = []
+    for key in keys {
+        // A client that reads no answers must not grow the queue.
+        if pending(c) + errors.len() > MAX_PENDING { return false }
+        let found = store.routes.get_view(key)
+        if found is .Some(state) && state.error is .Some(text) {
+            let registered = encode_text(bundle_registered_json())
+            errors.append_copy(registered)
+            let frame = encode_text(text)
+            errors.append_copy(frame)
+        } else if found is .Some(state) && state.has_bundle {
+            let registered = encode_text(bundle_registered_json())
+            c.outbox.push_bytes(registered)
+            let start = encode_text(update_start_json(true))
+            c.outbox.push_bytes(start)
+            let done = encode_text(update_done_json())
+            c.outbox.push_bytes(done)
+        } else {
+            let parts = key.split(":")
+            let platform: str = parts[0].clone()
+            let entry: str = parts[1].clone()
+            let missing = encode_text(error_json("GraphNotFoundError", "The bundle for $entry ($platform) was not found"))
+            errors.append_copy(missing)
+        }
+    }
+    c.outbox.push_bytes(errors)
+    true
+}
+
 /// Reads the frames a WebSocket client sent: pings are answered and a close is returned, also
-/// between the fragments of a message. A hot client has nothing else to say; commands on `/message`
-/// are ignored.
-priv fn on_frames(mut c: Conn, now: u64) {
-    let limit: u64 = if is_hot(c.kind) { 1024 } else { 1_048_576 }
-    while is_hot(c.kind) || c.kind == .Message {
+/// between the fragments of a message. A `/hot?entry=` or `/rattle-hot` client has nothing else to
+/// say; an `HMRClient` registers its bundles and logs; commands on `/message` are ignored.
+priv fn on_frames(mut c: Conn, now: u64, store: BundleStore, main_entry: Option<str>) {
+    let limit: u64 = if is_hot(c.kind) { 1024 } else if c.kind == .RnHot { 65_536 } else { 1_048_576 }
+    while is_hot(c.kind) || c.kind == .RnHot || c.kind == .Message {
         match decode_client_frame(c.inbox.view_of(), limit) {
             .Incomplete => return,
             .Invalid { code } => {
@@ -691,7 +765,11 @@ priv fn on_frames(mut c: Conn, now: u64) {
                     _ => {
                         let refused: Option<u16> = match c.message.add(move frame, limit) {
                             .Partial => .None,
-                            .Message { .. } => if is_hot(c.kind) { .Some(1008) } else { .None },
+                            .Message { opcode, payload } => {
+                                let allowed = c.kind == .Message
+                                    || (c.kind == .RnHot && opcode == .Text && on_rn_message(mut c, payload, store, main_entry))
+                                if allowed { .None } else { .Some(1008) }
+                            },
                             .Invalid { code } => .Some(code),
                         }
                         if refused is .Some(code) {
@@ -727,8 +805,8 @@ priv fn on_conn(mut s: HmrServer, fd: i32, readable: bool, failed: bool, now: u6
     if alive {
         if c.kind == .Http { on_request(mut c, now, s.config, s.port, s.root, s.store) }
         if c.kind == .Body { on_body(mut c, now, s.config, s.store) }
-        if is_hot(c.kind) || c.kind == .Message {
-            on_frames(mut c, now)
+        if is_hot(c.kind) || c.kind == .RnHot || c.kind == .Message {
+            on_frames(mut c, now, s.store, s.config.main_entry)
         }
         if c.kind == .Closing { c.inbox.clear() }
         // A request that can't complete any more, or a socket nobody reads.
@@ -776,7 +854,8 @@ priv fn accept_all(mut s: HmrServer, now: u64) needs { std.sys.Net, std.sys.Poll
     }
 }
 
-/// Queues `frames` on every connection of `kind` that follows `key`, and writes what it can. A
+/// Queues `frames` on every connection of `kind` that follows `key`, and writes what it can. For
+/// `.RnHot`, an empty `key` means every connection. A
 /// client that stopped reading is dropped, so it reconnects instead of buffering every edit.
 priv fn send_to_clients(mut s: HmrServer, kind: ConnKind, key: str, frames: [u8]) -> u64
     needs { std.sys.Net, std.sys.Poll } {
@@ -786,7 +865,8 @@ priv fn send_to_clients(mut s: HmrServer, kind: ConnKind, key: str, frames: [u8]
     for fd in fds {
         let .Some(c) = s.conns.remove(fd) else { continue }
         let alive = true
-        if c.kind == kind && c.key == key {
+        let follows = if kind == .RnHot { key.is_empty() || c.keys.contains(key) } else { c.key == key }
+        if c.kind == kind && follows {
             if pending(c) > MAX_PENDING {
                 alive = false
             } else {
@@ -805,9 +885,20 @@ priv fn send_to_clients(mut s: HmrServer, kind: ConnKind, key: str, frames: [u8]
 }
 
 /// Sends the hot clients of `key` the frames of the protocol each one reads.
-priv fn send_to_hot(mut s: HmrServer, key: str, frames: [u8], rattle_frames: [u8]) -> u64
+priv fn send_to_hot(mut s: HmrServer, key: str, frames: [u8], rattle_frames: [u8], rn_frames: [u8]) -> u64
     needs { std.sys.Net, std.sys.Poll } {
     send_to_clients(mut s, .Hot, key, frames) + send_to_clients(mut s, .RattleHot, key, rattle_frames)
+        + send_to_clients(mut s, .RnHot, key, rn_frames)
+}
+
+/// One update as Metro's three messages.
+priv fn update_frames(revision: str, added_json: str, modified_json: str, deleted_json: str) -> Vec<u8> {
+    let frames = encode_text(update_start_json(false))
+    let update = encode_text(update_json(revision, added_json, modified_json, deleted_json))
+    let done = encode_text(update_done_json())
+    frames.append_copy(update)
+    frames.append_copy(done)
+    frames
 }
 
 priv fn expire(mut s: HmrServer, now: u64) needs { std.sys.Net, std.sys.Poll } {
@@ -831,7 +922,13 @@ priv fn heartbeat(mut s: HmrServer, now: u64) needs { std.sys.Net, std.sys.Poll 
     for fd in s.conns.keys_view() {
         if s.conns.get_view(fd) is .Some(c) && is_hot(c.kind) && !keys.contains(c.key) { keys.push(c.key.clone()) }
     }
-    for key in keys { let _ = send_to_hot(mut s, key, beat, beat) }
+    for key in keys {
+        let _ = send_to_clients(mut s, .Hot, key, beat)
+        let _ = send_to_clients(mut s, .RattleHot, key, beat)
+    }
+    // `HMRClient` shows an error for a message it does not know, so its beat is a WebSocket ping.
+    let ping = encode_server_frame(.Ping, "")
+    let _ = send_to_clients(mut s, .RnHot, "", ping)
 }
 
 /// Waits up to `timeout_ms` for socket events and handles them. Returns how many there were.
@@ -860,8 +957,8 @@ pub fn HmrServer.step(mut s: HmrServer, timeout_ms: u64) -> u64
 
 /// Sends an update from `base_revision` to `revision` to the clients of a route, and keeps it for a
 /// client that is still on `base_revision`. If the store holds neither revision, the clients can't
-/// be on `base_revision`, so they are told to reload. `inverse_json` is for `/rattle-hot` clients, as
-/// in `rattle_update_json`. The stored bundle and map stay those of the last `set_bundle`. Returns
+/// be on `base_revision`, so they are told to reload. `inverse_json` maps each modified module to its
+/// parents, for `/rattle-hot` clients, as in `rattle_update_json`, and for `HMRClient`. The stored bundle and map stay those of the last `set_bundle`. Returns
 /// how many clients it reached.
 pub fn HmrServer.publish_update(mut s: HmrServer, platform: str, entry: str, base_revision: str,
                                 revision: str, added_json: str, modified_json: str,
@@ -877,14 +974,16 @@ pub fn HmrServer.publish_update(mut s: HmrServer, platform: str, entry: str, bas
     let frames: Vec<u8> = []
     let text = reload_json(entry, platform, .Some(revision.clone()))
     let rattle_frames = encode_text(text)
+    // `HMRClient` has no reload message. This error makes it ask the user to reload, as with Metro.
+    let lost = error_json("RevisionNotFoundError", "Reload to reconnect")
+    let rn_frames = encode_text(lost)
     if applies {
-        let start = encode_text(update_start_json(false))
-        let body = update_json(revision, added_json, modified_json, deleted_json)
-        let update = encode_text(body)
-        let done = encode_text(update_done_json())
-        frames.append_copy(start)
-        frames.append_copy(update)
-        frames.append_copy(done)
+        frames = update_frames(revision, added_json, modified_json, deleted_json)
+        let added = metro_modules_json(added_json)
+        let modified = rn_modified_json(modified_json, inverse_json)
+        if added is .Some(new_modules) && modified is .Some(changed) {
+            rn_frames = update_frames(revision, new_modules, changed, deleted_json)
+        }
         let rattle = rattle_update_json(entry, platform, base_revision, revision, added_json, modified_json, inverse_json)
         if rattle is .Some(message) { rattle_frames = encode_text(message) }
         if frames.len() <= MAX_PATCH && base_revision != revision {
@@ -894,7 +993,7 @@ pub fn HmrServer.publish_update(mut s: HmrServer, platform: str, entry: str, bas
         frames.append_copy(rattle_frames)
     }
     s.store.routes.insert(key.clone(), move state)
-    send_to_hot(mut s, key, frames, rattle_frames)
+    send_to_hot(mut s, key, frames, rattle_frames, rn_frames)
 }
 
 /// Shows a build error on the clients of a route, and answers bundle requests with it until a build
@@ -914,7 +1013,7 @@ pub fn HmrServer.publish_error(mut s: HmrServer, platform: str, entry: str, err_
     let rattle_frame = encode_text(rattle_text)
     state.rattle_error = rattle_text
     s.store.routes.insert(key.clone(), move state)
-    send_to_hot(mut s, key, frame, rattle_frame)
+    send_to_hot(mut s, key, frame, rattle_frame, frame)
 }
 
 /// Ends a build error when the fix left nothing to update.
@@ -924,12 +1023,15 @@ pub fn HmrServer.clear_error(mut s: HmrServer, platform: str, entry: str) -> u64
     let state = take_state(mut s.store, platform, entry)
     state.error = .None
     state.error_body = ""
+    let current = state.revision.clone() ?? ""
     s.store.routes.insert(key.clone(), move state)
     let frames = encode_text(update_start_json(false))
     let done = encode_text(update_done_json())
     frames.append_copy(done)
     let clear = encode_text(rattle_clear_json(entry, platform))
-    send_to_hot(mut s, key, frames, clear)
+    // `HMRClient` dismisses its error overlay only for an `update`.
+    let rn_frames = update_frames(current, "[]", "[]", "[]")
+    send_to_hot(mut s, key, frames, clear, rn_frames)
 }
 
 /// Tells every app on `/message` to reload. Returns how many there are.
