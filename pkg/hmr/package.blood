@@ -1,5 +1,6 @@
 Package {
     name: "bp_hmr"
+    version: "0.1.0"
     caps: [.Clock, .Fs, .Net, .Random]
     deps: [
         Dep { name: "bp_resolver", caps: [.Fs] }

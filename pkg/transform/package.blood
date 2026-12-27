@@ -1,4 +1,5 @@
 Package {
     name: "bp_transform"
+    version: "0.1.0"
     caps: []
 }

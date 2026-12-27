@@ -1,5 +1,6 @@
 Package {
     name: "bp_watch"
+    version: "0.1.0"
     caps: [.Clock, .Env, .Fs, .Net]
     // Tests run the daemon and its client as two tasks, and name sockets after the process.
     test_caps: [.Process, .Scheduler]

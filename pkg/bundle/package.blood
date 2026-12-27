@@ -1,5 +1,6 @@
 Package {
     name: "bp_bundle"
+    version: "0.1.0"
     caps: [.Clock, .Env, .Fs, .Process, .Random]
     deps: [
         Dep { name: "bp_graph", caps: [] }

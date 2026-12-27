@@ -1,5 +1,6 @@
 Package {
     name: "bloodpack"
+    version: "0.1.0"
     entry: "bloodpack.main"
     ffi: Ffi {}
     deps: [
