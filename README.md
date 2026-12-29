@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/ananjaemin/bloodpack.svg)](https://bloodpkg.org/pkg/ananjaemin/bloodpack/)
+
 <p align="center">
   <img src="docs/assets/banner.jpg" alt="Bloodpack — React Native Bundler in 100% Pure Blood" width="100%" />
 </p>
